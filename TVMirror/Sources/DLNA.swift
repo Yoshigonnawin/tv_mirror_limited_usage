@@ -239,12 +239,14 @@ enum DLNA {
 
     /// The TV's playback position in seconds (RelTime; Samsung reports it with millisecond precision).
     static func relTime(_ tv: TV) async -> Double? {
-        guard let c = tv.controlURL, let xml = try? await soap(c, "GetPositionInfo", [("InstanceID", "0")], timeout: 1),
+        guard let c = tv.controlURL, let xml = try? await soap(c, "GetPositionInfo", [("InstanceID", "0")],
+                                                            timeout: 1, session: telemetrySession),
               let r = xml.range(of: "<RelTime>"), let e = xml.range(of: "</RelTime>", range: r.upperBound..<xml.endIndex)
         else { return nil }
         let parts = xml[r.upperBound..<e.lowerBound].split(separator: ":").compactMap { Double($0) }
         guard parts.count == 3 else { return nil }
-        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+        let seconds = parts[0] * 3600 + parts[1] * 60 + parts[2]
+        return seconds.isFinite && seconds >= 0 ? seconds : nil
     }
 
     static func transportState(_ tv: TV) async -> String? {

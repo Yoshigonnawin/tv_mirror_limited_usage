@@ -66,7 +66,7 @@ enum Headless {
                 log("shutdown: stopping the stream")
                 // Join startup before cleanup so it can't create a display or send Play after Stop.
                 await startup?.value
-                monitor?.stop()
+                await monitor?.stop()
                 await engine.stopAndWait()
                 if let tv = activeTV { await DLNA.stop(tv) }
                 exit(code)

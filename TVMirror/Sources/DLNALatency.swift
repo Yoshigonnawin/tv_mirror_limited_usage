@@ -7,6 +7,7 @@ import Foundation
 /// the TV often and catch the moment the second changes — at that moment the screen shows "first frame + RelTime".
 /// If latency is above the target, the stream clock is slowed down (rate < 1): the TV receives content slightly
 /// faster than real time, plays it at 1× and thereby eats up the extra headroom.
+@MainActor
 final class DLNALatency {
     let tv: TV
     private unowned let engine: Engine
@@ -18,6 +19,8 @@ final class DLNALatency {
     private(set) var latency: Double?
     var onUpdate: ((Double) -> Void)?
     private var task: Task<Void, Never>?
+    private var stopping: Task<Void, Never>?
+    private var telemetry = LatencyTelemetry()
 
     init(tv: TV, engine: Engine, server: StreamServer, catchUp: Bool, target: Double = 1.0, catchRate: Double = 0.85) {
         self.tv = tv
@@ -29,13 +32,25 @@ final class DLNALatency {
     }
 
     func start() {
-        task = Task.detached { [weak self] in await self?.run() }
+        guard task == nil else { return }
+        task = Task { [weak self] in await self?.run() }
     }
 
-    func stop() {
-        task?.cancel()
-        task = nil
-        engine.setRate(1)
+    // The legacy GUI uses this non-awaiting entry point; it still cancels synchronously.
+    func requestStop() {
+        guard stopping == nil, let task else { return }
+        task.cancel()
+        stopping = Task {
+            await task.value
+            engine.setRate(1)
+            self.task = nil
+            stopping = nil
+        }
+    }
+
+    func stop() async {
+        requestStop()
+        await stopping?.value
     }
 
     /// Highest latency target worth catching up to; the TV player holds ~4 s on its own.
@@ -55,33 +70,67 @@ final class DLNALatency {
     }
 
     private func run() async {
+        // Reset promptly even when the polling task is suspended inside a SOAP request.
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await self.watchFreshness() }
+            await poll()
+            group.cancelAll()
+        }
+    }
+
+    private func watchFreshness() async {
+        while !Task.isCancelled, engine.running {
+            applyRate(at: now())
+            do { try await Task.sleep(nanoseconds: 200_000_000) } catch { return }
+        }
+    }
+
+    private func applyRate(at time: Double) {
+        guard !Task.isCancelled, stopping == nil else { return }
+        engine.setRate(telemetry.desiredRate(at: time, current: engine.playbackRate, enabled: catchUp,
+                                             target: target, catchRate: catchRate))
+    }
+
+    private func poll() async {
         var lastRel: Double?
-        var lastState = ""
-        var stateAt = 0.0
+        var nextStatePoll = 0.0
         var prevPoll = now()
         var lastChange = now()
-        var samples: [Double] = []
         var lastLog = 0.0
         var precise = false     // the TV reports RelTime with fractions of a second (Samsung does)
         while !Task.isCancelled, engine.running {
             let t = now()
-            if t - stateAt > 1 {
-                stateAt = t
-                if let st = await DLNA.transportState(tv), st != lastState {
+            if t >= nextStatePoll {
+                nextStatePoll = t + 1
+                let state = await DLNA.transportState(tv)
+                guard !Task.isCancelled else { return }
+                if state != telemetry.state {
                     let first = server.tsFirstMedia.map { String(format: "%.2f", $0) } ?? "-"
-                    log(String(format: "DLNA: TV → %@ (stream %.2f s, first frame %@)", st, engine.mediaNow, first))
-                    lastState = st
-                    if st != "PLAYING" { engine.setRate(1) }
+                    log(String(format: "DLNA: TV → %@ (stream %.2f s, first frame %@)", state ?? "unknown", engine.mediaNow, first))
                 }
+                let received = now()
+                telemetry.recordState(state, at: received)
+                applyRate(at: received)
             }
             let t1 = now()
-            guard let rel = await DLNA.relTime(tv) else {
+            let position = await DLNA.relTime(tv)
+            guard !Task.isCancelled else { return }
+            let t2 = now()
+            guard let rel = position else {
+                telemetry.resetMeasurements()
+                applyRate(at: t2)
+                lastRel = nil
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 continue
             }
-            let t2 = now()
+            // Raise the target on a stopped position before applying the stale-data fallback.
+            if rel != lastRel { lastChange = t2 }
+            if t2 - lastChange > 2, engine.playbackRate < 1 {
+                telemetry.resetMeasurements()
+                raiseTarget(by: 0.5, "TV player stalled")
+            }
             if rel != rel.rounded() { precise = true }
-            if let lr = lastRel, rel > lr, rel - lr < 3, t2 - t1 < 0.2, let first = server.tsFirstMedia {
+            if let lr = lastRel, rel > lr, rel - lr < 3, let first = server.tsFirstMedia {
                 // Precise RelTime — the moment of measurement is the middle of the request. Whole seconds — the second
                 // changed somewhere between the previous poll and this one, take the middle (needs frequent polling).
                 let tc = precise ? (t1 + t2) / 2 : (prevPoll + (t1 + t2) / 2) / 2
@@ -89,39 +138,25 @@ final class DLNALatency {
                 let sample = m - (first + rel)
                 // A jump in latency = the TV player "hiccuped" and refilled its buffer. So the target
                 // is too low for this network — raise it and catch up again.
-                if let prev = latency, sample > prev + 1.0, samples.count >= 3 {
-                    samples.removeAll()
-                    raiseTarget(by: 0.25, String(format: "TV rebuffered (latency %.2f → %.2f s)", prev, sample))
+                if let prev = telemetry.recordPosition(sample, roundTrip: t2 - t1, at: t2) {
+                    let info = String(format: "TV rebuffered (latency %.2f → %.2f s)", prev, sample)
+                    if catchUp { raiseTarget(by: 0.25, info) } else { log("DLNA: \(info)") }
                 }
-                samples.append(sample)
-                if samples.count > 5 { samples.removeFirst() }
-                let med = samples.sorted()[samples.count / 2]
-                latency = med
-                onUpdate?(med)
-                if t2 - lastLog > 5 {
-                    lastLog = t2
-                    log(String(format: "DLNA: latency ≈ %.2f s, rate %.2f, target %.2f", med, engine.playbackRate, target))
-                }
-                if catchUp && lastState == "PLAYING" && samples.count >= 3 {
-                    if med > target + 0.3 {
-                        engine.setRate(catchRate)
-                    } else if med < target + 0.05 {
-                        engine.setRate(1)
+                if telemetry.lastAcceptedAt == t2, let med = telemetry.median {
+                    latency = med
+                    onUpdate?(med)
+                    if t2 - lastLog > 5 {
+                        lastLog = t2
+                        log(String(format: "DLNA: latency ≈ %.2f s, rate %.2f, target %.2f", med, engine.playbackRate, target))
                     }
                 }
             }
-            if rel != lastRel { lastChange = t2 }
-            // The TV stalled (buffer ran out) — stop catching up and aim for a larger latency
-            if lastState == "PLAYING", t2 - lastChange > 2.5, engine.playbackRate < 1 {
-                engine.setRate(1)
-                samples.removeAll()
-                raiseTarget(by: 0.5, "TV player stalled")
-            }
+            applyRate(at: t2)
             lastRel = rel
             prevPoll = t2
             // Poll often only while catching up or while samples are still being collected; after that, once a second.
-            let calm = precise && engine.playbackRate == 1 && samples.count >= 5
-            try? await Task.sleep(nanoseconds: calm ? 1_000_000_000 : 80_000_000)
+            let calm = precise && engine.playbackRate == 1 && telemetry.hasFullWindow
+            try? await Task.sleep(nanoseconds: calm ? 750_000_000 : 80_000_000)
         }
     }
 }

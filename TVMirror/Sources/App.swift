@@ -228,7 +228,7 @@ final class AppModel: ObservableObject {
 
     func stop() {
         guard phase != .idle else { return }
-        monitor?.stop(); monitor = nil
+        monitor?.requestStop(); monitor = nil
         engine.stop()
         phase = .idle
         latency = nil
@@ -240,13 +240,13 @@ final class AppModel: ObservableObject {
     }
 
     func shutdown() async {
-        monitor?.stop(); monitor = nil
+        monitor?.requestStop(); monitor = nil
         await engine.stopAndWait()
         if let tv = activeTV { await DLNA.stop(tv) }
     }
 
     private func engineStopped(_ reason: String) {
-        monitor?.stop(); monitor = nil
+        monitor?.requestStop(); monitor = nil
         phase = .idle
         latency = nil
         tvConnected = false
