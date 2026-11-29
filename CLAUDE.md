@@ -1,0 +1,6 @@
+# TVMirror: заметки для агентов
+
+- Локальные отчёты (JSON + текст): `~/Library/Application Support/TVMirror/reports`. Сначала прочитайте свежий отчёт; отдельный лог Menu — `~/Library/Logs/TVMirrorMenu.log`. Не публикуйте их без разрешения владельца.
+- Без Xcode: `./build-headless.sh --menubar TVMirror/build/verify/TVMirrorMenu.app` для AppKit, `./build-headless.sh TVMirror/build/verify/TVMirrorHeadless.app` для CLI. Проверяйте через `--help` и офлайн-тесты в `TVMirror/Tests/`, не запуском приложения.
+- Не заменяйте рабочую `.app`, не останавливайте текущий TVMirror, не меняйте TCC и не запускайте поиск, захват или DLNA на реальном ТВ без разрешения владельца.
+- «Кино»: 1080p60, padding 8000, без догона (`target 1.5` — диагностический). «Интерактив»: 1080p60, padding 8000, догон `target 0.8`, `rate 0.85`. `Расширить` — виртуальный экран, `Дублировать` — основной.
