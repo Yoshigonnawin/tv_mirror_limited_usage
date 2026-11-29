@@ -29,6 +29,12 @@ if args.contains("--help") || args.contains("-h") {
     case .absent: exit(1)
     case .unknown: exit(3)
     }
+} else if args.dropFirst().first == "--stop-session" {
+    guard args.count == 3 || (args.count == 4 && args[3] == "--legacy"), args[2].hasPrefix("/") else { exit(2) }
+    exit(SessionControl.run(executable: args[2], legacy: args.count == 4))
+} else if args.dropFirst().first == "--start-session" {
+    guard args.count >= 4, args[2].hasPrefix("/"), args[3].hasPrefix("/") else { exit(2) }
+    exit(SessionControl.run(executable: args[2], launch: .init(app: args[3], arguments: Array(args.dropFirst(4)))))
 } else if args.dropFirst().first == "--install-headless" {
     guard args.count == 4 else { exit(2) }
     do { try HeadlessInstall.install(staged: args[2], destination: args[3]) } catch {
