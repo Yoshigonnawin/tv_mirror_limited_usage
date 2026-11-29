@@ -73,7 +73,20 @@ enum Headless {
                 log("could not start: \(error.localizedDescription)"); exit(1)
             }
             if let ip = value("--tv") {
-                guard let tv = await DLNA.probe(ip: ip) else { log("TV \(ip) is not responding"); exit(1) }
+                var tv: TV?
+                for attempt in 1...20 {
+                    tv = await DLNA.probe(ip: ip)
+                    guard !Task.isCancelled else { return }
+                    if tv != nil { break }
+                    log("TV \(ip) is not responding (attempt \(attempt)/20) — waiting for Local Network permission")
+                    if attempt < 20 {
+                        do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+                    }
+                }
+                guard let tv else {
+                    log("TV \(ip) is not responding — check the address and Local Network permission.")
+                    exit(1)
+                }
                 activeTV = tv
                 let me = localIP(toward: tv.ip) ?? "127.0.0.1"
                 let path = server.authorize(host: tv.ip)
