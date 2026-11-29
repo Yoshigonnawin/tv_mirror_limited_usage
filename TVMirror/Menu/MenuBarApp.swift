@@ -64,6 +64,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(menu, "▶ Кино", #selector(kino), enabled: idle)
         add(menu, "▶ Интерактив", #selector(interactive), enabled: idle)
         add(menu, "■ Стоп", #selector(stop), enabled: !idle && stream.phase != .stopping && !quitting)
+        if stream.canReconnect { add(menu, "Переподключить", #selector(reconnect), enabled: !quitting) }
 
         let mode = submenu(menu, "Режим")
         add(mode, "Расширить", #selector(changeMode(_:)), represented: true, checked: extend, enabled: idle)
@@ -130,6 +131,11 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func stop() {
         record("Стоп", "Запрошена остановка")
         stream.stop()
+    }
+
+    @objc private func reconnect() {
+        record("Переподключить", "Запрошено пользователем")
+        stream.reconnect()
     }
 
     @objc private func changeMode(_ sender: NSMenuItem) {

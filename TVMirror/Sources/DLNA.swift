@@ -272,6 +272,18 @@ enum DLNA {
         return current
     }
 
+    /// A recovery must not perform Stop or SetAVTransportURI. Narrow the remaining race
+    /// with the remote control by checking the URI and state again before sending Play.
+    static func resumeCurrentStream(_ tv: TV, uri: String, stillNeeded: @MainActor () -> Bool) async throws -> Bool {
+        guard let c = tv.controlURL, await currentURI(tv) == uri,
+              !Task.isCancelled, await transportState(tv) == "PLAYING"
+        else { return false }
+        try Task.checkCancellation()
+        guard await stillNeeded() else { return false }
+        try await soap(c, "Play", [("InstanceID", "0"), ("Speed", "1")], timeout: 1, session: telemetrySession)
+        return true
+    }
+
     static func xmlEscape(_ s: String) -> String {
         s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")

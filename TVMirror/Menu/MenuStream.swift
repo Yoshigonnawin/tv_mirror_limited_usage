@@ -31,6 +31,8 @@ final class MenuStream {
         let engine: Engine
         var monitor: DLNALatency?
         var startup: Task<Void, Never>?
+        var recovery: Task<Void, Never>?
+        var reconnect = ReconnectPolicy()
 
         init(preset: ViewingPreset, extend: Bool, ip: String) {
             self.preset = preset
@@ -48,6 +50,10 @@ final class MenuStream {
     private var cleanup: Task<Void, Never>?
     var onChange: (() -> Void)?
     var onResult: ((String, String) -> Void)?
+    var canReconnect: Bool {
+        guard let session, phase == .waiting, case .manual = session.reconnect.state else { return false }
+        return true
+    }
 
     var status: String {
         switch phase {
@@ -129,7 +135,9 @@ final class MenuStream {
                 s.monitor = monitor
                 monitor.start()
                 onResult?(preset.title, "ТВ принял команду Play")
+                s.reconnect.begin(now: now(), hasClient: s.server.tsCount(from: s.ip) > 0)
                 clientChanged(s)
+                s.recovery = Task { [weak self] in await self?.recover(s, tv: tv, uri: uri) }
             } catch {
                 guard !Task.isCancelled else { return }
                 end(error: error.localizedDescription, action: preset.title)
@@ -139,7 +147,9 @@ final class MenuStream {
 
     private func clientChanged(_ s: Session) {
         guard s.monitor != nil, phase != .stopping else { return }
-        if s.server.tsCount(from: s.ip) > 0 {
+        let hasClient = s.server.tsCount(from: s.ip) > 0
+        s.reconnect.clientChanged(now: now(), hasClient: hasClient)
+        if hasClient {
             if phase != .playing {
                 show(.playing)
                 onResult?(s.preset.title, "Телевизор читает поток")
@@ -149,12 +159,102 @@ final class MenuStream {
         }
     }
 
+    func reconnect() {
+        guard canReconnect, let session else { return }
+        session.reconnect.requestManual(now: now())
+        show(.waiting, "Переподключение…")
+    }
+
+    private func recover(_ s: Session, tv: TV, uri: String) async {
+        while !Task.isCancelled {
+            guard self.session === s, phase != .stopping else { return }
+            if let ticket = s.reconnect.next(now: now()) {
+                let action = ticket.explicitlyRequested ? "Переподключить" : "Автопереподключение"
+                show(.waiting, "Проверяю подключение ТВ…")
+                let effect: ReconnectPolicy.Effect
+                if ticket.explicitlyRequested {
+                    effect = .playCurrentURI
+                } else {
+                    let state = await DLNA.transportState(tv)
+                    let remote: ReconnectPolicy.Remote
+                    switch state {
+                    case "STOPPED", "PAUSED_PLAYBACK", "NO_MEDIA_PRESENT":
+                        remote = .stoppedOrOtherSource
+                    case "PLAYING":
+                        if let current = await DLNA.currentURI(tv) {
+                            remote = current == uri ? .playingOurURI : .stoppedOrOtherSource
+                        } else { remote = .unavailable }
+                    default: remote = .unavailable
+                    }
+                    guard !Task.isCancelled else { return }
+                    clientChanged(s)
+                    guard s.reconnect.isCurrent(ticket) else { continue }
+                    effect = s.reconnect.observed(remote, ticket: ticket, now: now())
+                }
+                if effect == .playCurrentURI {
+                    // A replacement GET can land while the renderer probe is in flight.
+                    clientChanged(s)
+                    guard !Task.isCancelled, s.reconnect.isCurrent(ticket) else { continue }
+                    let accepted: Bool
+                    do {
+                        if ticket.explicitlyRequested {
+                            try await DLNA.play(tv, url: uri)
+                            accepted = true
+                        } else {
+                            accepted = try await DLNA.resumeCurrentStream(tv, uri: uri) { [weak self] in
+                                guard let self, !Task.isCancelled, s.reconnect.isCurrent(ticket) else { return false }
+                                self.clientChanged(s)
+                                return s.reconnect.isCurrent(ticket)
+                            }
+                        }
+                    } catch {
+                        if Task.isCancelled { return }
+                        onResult?(action, "Ошибка: \(error.localizedDescription)")
+                        finishRecovery(s, ticket: ticket, accepted: false)
+                        continue
+                    }
+                    guard !Task.isCancelled else { return }
+                    clientChanged(s)
+                    guard s.reconnect.isCurrent(ticket) else { continue }
+                    onResult?(action, accepted ? "Play подтверждён; ожидаю подключение" : "ТВ больше не подтверждает этот поток")
+                    if ticket.explicitlyRequested && accepted {
+                        do { try await Task.sleep(for: .seconds(ReconnectPolicy.grace)) } catch { return }
+                        clientChanged(s)
+                    }
+                    finishRecovery(s, ticket: ticket, accepted: accepted)
+                } else {
+                    onResult?(action, effect == .offerManual ? "Нужно ручное переподключение" : "ТВ пока не подтвердил поток")
+                    showRecovery(s)
+                }
+            }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        }
+    }
+
+    private func finishRecovery(_ s: Session, ticket: ReconnectPolicy.Ticket, accepted: Bool) {
+        _ = s.reconnect.finish(ticket, now: now(), accepted: accepted)
+        showRecovery(s)
+    }
+
+    private func showRecovery(_ s: Session) {
+        switch s.reconnect.state {
+        case .scheduled: show(.waiting, "Связь с ТВ прервана; жду повторного подключения…")
+        case .manual(.otherSource): show(.waiting, "ТВ остановлен или выбран другой источник")
+        case .manual(.attemptsExhausted): show(.waiting, "ТВ не отвечает или не подтвердил поток")
+        case .manual(.noClient): show(.waiting, "ТВ пока не открыл поток; можно переподключить вручную")
+        default: break
+        }
+    }
+
     private func end(error: String? = nil, action: String = "Стоп") {
         guard cleanup == nil, let s = session else { return }
         show(.stopping)
+        s.reconnect.stop()
         s.startup?.cancel()
+        s.recovery?.cancel()
         cleanup = Task { [self] in
             await s.startup?.value
+            await s.recovery?.value
             await s.monitor?.stop()
             await s.engine.stopAndWait()
             // Never stop something the user selected on the TV after our stream.
