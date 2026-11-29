@@ -51,11 +51,6 @@ codesign --force --sign - --identifier "$identifier" \
   -r '=designated => identifier "local.tvmirror.app"' "$bundle"
 codesign --verify --strict "$bundle"
 
-# Only install into an unused path until safe replacement is available.
-if [[ -e "$app" || -L "$app" ]]; then
-  printf 'Путь уже занят: %s. Укажите другой путь к .app.\n' "$app" >&2
-  exit 2
-fi
-mv -- "$bundle" "$app"
+"$bundle/Contents/MacOS/TVMirror" --install-headless "$bundle" "$app"
 printf 'Готово: %s\n' "$app"
 echo 'После пересборки может понадобиться заново выдать разрешения «Запись экрана» и «Локальная сеть».'

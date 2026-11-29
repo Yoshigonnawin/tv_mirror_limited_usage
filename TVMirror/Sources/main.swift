@@ -29,6 +29,12 @@ if args.contains("--help") || args.contains("-h") {
     case .absent: exit(1)
     case .unknown: exit(3)
     }
+} else if args.dropFirst().first == "--install-headless" {
+    guard args.count == 4 else { exit(2) }
+    do { try HeadlessInstall.install(staged: args[2], destination: args[3]) } catch {
+        stderrLine(error.localizedDescription)
+        exit(1)
+    }
 } else if args.dropFirst().first == "--check-stream-lock" {
     guard args.count <= 3, let seconds = UInt32(args.count == 3 ? args[2] : "0"), seconds <= 60 else {
         stderrLine("--check-stream-lock takes an optional hold time of 0…60 seconds.")
