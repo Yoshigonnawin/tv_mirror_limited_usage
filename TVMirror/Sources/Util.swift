@@ -83,6 +83,37 @@ enum Redact {
     }()
     private static let ipv4 = try! NSRegularExpression(pattern: #"(?<![0-9.])([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(?![0-9.])"#)
     private static let token = try! NSRegularExpression(pattern: #"/screen-[0-9a-f]{32}\.ts"#)
+    private static let reportURL = try! NSRegularExpression(pattern: #"(?i)\b[a-z][a-z0-9+.-]*://[^\s<>"']+"#)
+    private static let reportHome = try! NSRegularExpression(pattern: #"(?i)/(?:Users|home)/[^/\s<>"']+"#)
+    private static let reportLocalHost = try! NSRegularExpression(pattern: #"(?i)\b[\p{L}0-9_-]+(?:\.[\p{L}0-9_-]+)*\.local\b"#)
+    private static let percentEscapes = try! NSRegularExpression(pattern: #"(?i)(?:%[0-9a-f]{2})+"#)
+    private static let reportIPv6 = try! NSRegularExpression(
+        pattern: #"(?i)(?<![\p{L}0-9:])(?:[0-9a-f]{0,4}:){2,7}(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-f]{0,4})(?:%[a-z0-9_.-]+)?(?![\p{L}0-9:])"#)
+    private static let reportIPv4 = try! NSRegularExpression(pattern: #"(?i)(?<![0-9.])(?:[0-9]{1,3}|x)(?:\.(?:[0-9]{1,3}|x)){3}(?![0-9.])"#)
+
+    /// Export stricter than the live log: even loopback IPs and masked LAN suffixes are removed.
+    static func report(_ message: String, identifiers: [String]) -> String {
+        // Decode valid fragments even if another percent sign is literal (e.g. an IPv6 scope).
+        var s = replace(percentEscapes, in: message) { $0[0].removingPercentEncoding ?? $0[0] }
+        s = replace(reportURL, in: s) { _ in "<URL>" }
+        let known = Set((identifiers + [NSUserName(), NSFullUserName()]).map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty })
+        for value in known.sorted(by: { $0.count > $1.count }) {
+            let pattern = "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: value) + "(?![\\p{L}\\p{N}])"
+            if let re = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
+                s = replace(re, in: s) { _ in "<device>" }
+            }
+        }
+        s = replace(reportHome, in: s) { _ in "~" }
+        s = replace(reportLocalHost, in: s) { _ in "<host>" }
+        s = replace(reportIPv6, in: s) { matches in
+            let address = matches[0].split(separator: "%", maxSplits: 1)[0]
+            var parsed = in6_addr()
+            return inet_pton(AF_INET6, String(address), &parsed) == 1 ? "<IP>" : matches[0]
+        }
+        return replace(reportIPv4, in: line(s)) { _ in "<IP>" }
+    }
 
     static func line(_ msg: String) -> String {
         var s = msg

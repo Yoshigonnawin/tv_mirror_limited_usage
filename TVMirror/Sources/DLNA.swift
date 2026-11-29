@@ -48,11 +48,11 @@ enum DLNA {
         for var tv in found.values {
             if let info = await samsungInfo(ip: tv.ip) {
                 tv.samsung = true
-                tv.model = tv.model ?? info.model
+                tv.model = info.model ?? tv.model
             }
             result.append(tv)
         }
-        log("TVs found: \(result.count)" + result.map { " · \($0.model ?? "unknown model") (\($0.ip))" }.joined())
+        log("TVs found: \(result.count)")
         return (result.sorted { $0.samsung && !$1.samsung }, blocked && result.isEmpty)
     }
 
@@ -65,7 +65,7 @@ enum DLNA {
         if tv == nil { tv = TV(ip: ip, name: info?.name ?? ip) }
         if let info {
             tv!.samsung = true
-            tv!.model = tv!.model ?? info.model
+            tv!.model = info.model ?? tv!.model
             tv!.name = info.name ?? tv!.name
         }
         return tv
@@ -205,7 +205,8 @@ enum DLNA {
         let (data, resp) = try await session.data(for: req)
         let text = String(decoding: data, as: UTF8.self)
         if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
-            throw SoapError(text: tr("the TV rejected \(action): HTTP \(http.statusCode) \(text.prefix(200))", "ТВ отклонил \(action): HTTP \(http.statusCode) \(text.prefix(200))"))
+            // A renderer can include device names and addresses in a fault body.
+            throw SoapError(text: tr("the TV rejected \(action): HTTP \(http.statusCode)", "ТВ отклонил \(action): HTTP \(http.statusCode)"))
         }
         return text
     }

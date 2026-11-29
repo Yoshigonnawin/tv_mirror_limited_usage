@@ -74,6 +74,11 @@ final class Engine {
     private(set) var fpsOut = 0.0, kbpsOut = 0.0, capturedFps = 0.0, encodeMs = 0.0
     private var statT = 0.0
 
+    func streamStatistics() -> (fps: Double, kbps: Double) {
+        lock.lock(); defer { lock.unlock() }
+        return (fpsOut, kbpsOut)
+    }
+
     /// MPEG-TS timestamp offset from PCR: how much time the TV has to decode.
     private let tsDelay = 0.15
 

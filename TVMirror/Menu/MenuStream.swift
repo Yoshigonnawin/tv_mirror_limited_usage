@@ -50,6 +50,7 @@ final class MenuStream {
     private var cleanup: Task<Void, Never>?
     var onChange: (() -> Void)?
     var onResult: ((String, String) -> Void)?
+    var onTVObserved: ((TV) -> Void)?
     var canReconnect: Bool {
         guard let session, phase == .waiting, case .manual = session.reconnect.state else { return false }
         return true
@@ -114,6 +115,7 @@ final class MenuStream {
                     throw Failure("Телевизор не ответил. Проверьте IP и разрешение «Локальная сеть».")
                 }
                 s.tv = tv
+                onTVObserved?(tv)
                 let server = s.server
                 try await Task.detached { try server.start() }.value
                 try Task.checkCancellation()

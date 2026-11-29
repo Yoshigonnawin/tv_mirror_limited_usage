@@ -11,6 +11,9 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var discoverTask: Task<Void, Never>?
     private var quitting = false
     private var statusLine: NSMenuItem?
+    private var recentActions: [IssueReport.Action] = []
+    private var recentErrors: [String] = []
+    private var deviceNames: Set<String> = []
 
     private var selectedIP: String? { defaults.string(forKey: "menu.tvIP") }
     private var extend: Bool { defaults.object(forKey: "menu.extend") as? Bool ?? true }
@@ -29,6 +32,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         stream.onChange = { [weak self] in self?.updateStatus() }
         stream.onResult = { [weak self] action, result in self?.record(action, result) }
+        stream.onTVObserved = { [weak self] tv in self?.rememberName(tv) }
         let shutdown = Shutdown { [weak self] code in
             Task {
                 await self?.finish()
@@ -83,6 +87,8 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(television, "Ввести IP…", #selector(enterIP), enabled: idle)
         menu.addItem(.separator())
         add(menu, "Открыть лог", #selector(openLog))
+        add(menu, "Что-то не работает…", #selector(reportIssue), enabled: !quitting)
+        add(menu, "Показать отчёты в Finder", #selector(showReports))
         let login = SMAppService.mainApp.status
         add(menu, "Запускать при входе", #selector(toggleLogin), checked: login == .enabled || login == .requiresApproval)
         add(menu, "Выйти", #selector(quit), enabled: !quitting)
@@ -110,7 +116,20 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func record(_ action: String, _ result: String) {
+        recentActions.append(.init(time: Date(), action: action, result: result))
+        if recentActions.count > 40 { recentActions.removeFirst() }
+        if result.hasPrefix("Ошибка") {
+            recentErrors.append("\(action): \(result)")
+            if recentErrors.count > 12 { recentErrors.removeFirst() }
+        }
         log("ui: \(action) → \(result)")
+    }
+
+    private func rememberName(_ tv: TV) {
+        deviceNames.insert(tv.name)
+        let withoutPrefix = tv.name.replacingOccurrences(of: "[TV] ", with: "")
+        deviceNames.insert(withoutPrefix)
+        deviceNames.insert(tv.label)
     }
 
     @objc private func kino() { start(.kino) }
@@ -158,6 +177,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             discoverTask = nil
             guard !Task.isCancelled else { return }
             tvs = found
+            for tv in found { rememberName(tv) }
             if blocked {
                 record("Обновить список", "Ошибка: нет доступа к локальной сети")
                 notice("Нет доступа к локальной сети", "Разрешите TVMirror Menu доступ в настройках macOS и повторите поиск.")
@@ -192,6 +212,88 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openLog() {
         let opened = NSWorkspace.shared.open(Log.shared.fileURL)
         record("Открыть лог", opened ? "Открыт" : "Ошибка открытия")
+    }
+
+    @objc private func reportIssue() {
+        let recent = recentActions.reversed().map(\.action).filter {
+            !["Что-то не работает", "Показать отчёты"].contains($0)
+        }
+        let common = ["Кнопка Кино", "Кнопка Интерактив", "Стоп", "Выбор ТВ", "Расширить/Дублировать",
+                      "Нет картинки", "Нет звука", "Сильно отстаёт", "Картинка тормозит/артефакты",
+                      "Экран не убрался", "Другое"]
+        var seen: Set<String> = []
+        let titles = Array(recent.filter { seen.insert($0).inserted }.prefix(5))
+        seen = Set(titles)
+        let choices = titles + common.filter { seen.insert($0).inserted }
+        record("Что-то не работает", "Форма открыта")
+
+        let alert = NSAlert()
+        alert.messageText = "Что-то не работает?"
+        alert.informativeText = "Отчёт сохранится только на этом Mac. Не добавляйте в комментарий чужие имена и адреса."
+        alert.addButton(withTitle: "Сохранить")
+        alert.addButton(withTitle: "Отмена")
+        let form = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 145))
+        let choiceLabel = NSTextField(labelWithString: "Что не работает")
+        choiceLabel.frame = NSRect(x: 0, y: 124, width: 340, height: 18)
+        let choice = NSPopUpButton(frame: NSRect(x: 0, y: 94, width: 340, height: 27))
+        choice.addItems(withTitles: choices)
+        choice.selectItem(withTitle: titles.first ?? "Другое")
+        let commentLabel = NSTextField(labelWithString: "Комментарий (необязательно)")
+        commentLabel.frame = NSRect(x: 0, y: 72, width: 340, height: 18)
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 340, height: 70))
+        scroll.borderType = .bezelBorder
+        scroll.hasVerticalScroller = true
+        let comment = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+        comment.isRichText = false
+        comment.isVerticallyResizable = true
+        comment.autoresizingMask = [.width]
+        comment.textContainer?.widthTracksTextView = true
+        scroll.documentView = comment
+        for view in [choiceLabel, choice, commentLabel, scroll] as [NSView] { form.addSubview(view) }
+        alert.accessoryView = form
+        NSApp.activate()
+        guard alert.runModal() == .alertFirstButtonReturn else { record("Что-то не работает", "Отменено"); return }
+
+        record("Что-то не работает", "Сохранение локального отчёта")
+        let report = makeReport(issue: choice.titleOfSelectedItem ?? "Другое", comment: String(comment.string.prefix(4000)))
+        do {
+            try IssueReportStore.save(report)
+            record("Что-то не работает", "Отчёт сохранён")
+            let saved = NSAlert()
+            saved.messageText = "Отчёт сохранён"
+            saved.informativeText = "JSON и текст доступны в папке отчётов. Ничего не отправлено."
+            saved.addButton(withTitle: "OK")
+            saved.addButton(withTitle: "Показать отчёты в Finder")
+            if saved.runModal() == .alertSecondButtonReturn { showReports() }
+        } catch {
+            record("Что-то не работает", "Ошибка: \(error.localizedDescription)")
+            notice("Не удалось сохранить отчёт", "Проверьте доступ к папке отчётов и свободное место на диске.")
+        }
+    }
+
+    private func makeReport(issue: String, comment: String) -> IssueReport {
+        let s = stream.session
+        let tv = s?.tv ?? tvs.first { $0.ip == selectedIP }
+        let stats = s?.engine.streamStatistics()
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+        let revision = Bundle.main.object(forInfoDictionaryKey: "TVMirrorBuildRevision") as? String ?? "unknown"
+        let state = IssueReport.State(status: stream.status, preset: s?.preset.rawValue,
+                                      mode: (s?.extend ?? extend) ? "extend" : "mirror",
+                                      tvModel: tv?.model, latencySeconds: s?.monitor?.latency,
+                                      fps: stats?.fps, bitrateKbps: stats?.kbps, errors: recentErrors)
+        return IssueReport(time: Date(), build: .init(version: version, commit: revision),
+                           issue: issue, comment: comment, state: state, actions: recentActions,
+                           logTail: Log.shared.lines, identifiers: Array(deviceNames))
+    }
+
+    @objc private func showReports() {
+        do {
+            try IssueReportStore.prepare()
+            let opened = NSWorkspace.shared.open(IssueReportStore.directory)
+            record("Показать отчёты", opened ? "Открыто в Finder" : "Ошибка открытия")
+        } catch {
+            record("Показать отчёты", "Ошибка: \(error.localizedDescription)")
+        }
     }
 
     @objc private func toggleLogin() {
