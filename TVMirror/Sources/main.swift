@@ -4,10 +4,23 @@ import Foundation
 // No arguments — the regular windowed app.
 // With --headless / --discover — command-line mode for testing and debugging:
 //   TVMirror --discover
-//   TVMirror --headless --test-pattern [--port 8090] [--height 1080] [--fps 30] [--no-audio]
-//            [--tv 192.168.1.50 --catchup --pad-kbps 8000] [--duration 20]
 let args = CommandLine.arguments
-if args.contains("--headless") || args.contains("--discover") {
+if args.contains("--help") || args.contains("-h") {
+    print("""
+    TVMirror — stream the Mac screen and audio to a DLNA TV.
+
+    Usage:
+      TVMirror --help
+      TVMirror --discover
+      TVMirror --headless --tv <private IPv4> [--extend] [--height 1080] [--fps 60]
+               [--pad-kbps 8000] [--catchup --target 0.8 --catch-rate 0.85]
+      TVMirror --headless --test-pattern [--port 8090] [--no-audio] [--duration 20]
+
+    --extend creates a second display; without it TVMirror mirrors the Mac screen.
+    --catchup can mute audio while reducing the TV's buffer.
+    Without --tv, --headless serves a stream for local testing.
+    """)
+} else if args.contains("--headless") || args.contains("--discover") {
     Headless.run(args)
 } else {
     TVMirrorApp.main()
@@ -34,15 +47,43 @@ enum Headless {
             guard let i = args.firstIndex(of: k), i + 1 < args.count else { return nil }
             return args[i + 1]
         }
+        func argumentError(_ message: String) -> Never {
+            FileHandle.standardError.write(Data((message + "\n").utf8))
+            exit(2)
+        }
+        func bounded<T: Comparable>(_ flag: String, _ fallback: T, _ range: ClosedRange<T>,
+                                    _ parse: (String) -> T?) -> T {
+            guard args.contains(flag) else { return fallback }
+            guard let n = value(flag).flatMap(parse), range.contains(n) else {
+                argumentError("\(flag) must be in \(range.lowerBound)…\(range.upperBound).")
+            }
+            return n
+        }
+        let ip = value("--tv")
+        if args.contains("--tv"), ip.map(isPrivateIPv4) != true {
+            argumentError("--tv requires a private IPv4 address. Use --discover to find the TV.")
+        }
+        let duration = value("--duration").flatMap(Double.init)
+        if args.contains("--duration"), duration.map({ $0 > 0 && $0 <= Double(UInt32.max) }) != true {
+            argumentError("--duration requires a positive finite number of seconds.")
+        }
+        let port = bounded("--port", UInt16(8090), 1...65525, { UInt16($0) }) // StreamServer tries 10 consecutive ports.
+        let fps = bounded("--fps", 30, 1...120, { Int($0) })
+        let padKbps = bounded("--pad-kbps", 0, 0...100_000, { Int($0) })
+        let target = bounded("--target", 1.0, 0.1...DLNALatency.maxTarget, { Double($0) })
+        let catchRate = bounded("--catch-rate", 0.85, 0.1...1.0, { Double($0) })
+        let height = bounded("--height", 1080, 16...2160, { Int($0) })
+        let width = args.contains("--width") ? bounded("--width", 1920, 16...4096, { Int($0) }) : nil
+
         let server = StreamServer()
         let engine = Engine(server: server)
         var cfg = StreamConfig()
         cfg.testPattern = args.contains("--test-pattern")
-        cfg.height = Int(value("--height") ?? "1080") ?? 1080
-        cfg.fps = Int(value("--fps") ?? "30") ?? 30
+        cfg.height = height
+        cfg.fps = fps
         cfg.audio = !args.contains("--no-audio")
         cfg.bitrate = Int(value("--bitrate") ?? "") ?? StreamConfig.bitrate(height: cfg.height, fps: cfg.fps)
-        if let w = value("--width") { cfg.width = Int(w) }
+        cfg.width = width
         cfg.lowLatency = !args.contains("--no-lowlatency")
         cfg.profile = value("--profile") ?? "auto"
         cfg.ltr = args.contains("--ltr")
@@ -53,7 +94,7 @@ enum Headless {
         if let m = value("--mime") { StreamServer.dlnaMime = m }
         StreamServer.dlnaPN = value("--pn")
         StreamServer.dlnaTLAG = args.contains("--tlag")
-        StreamServer.padBytesPerSecond = (Int(value("--pad-kbps") ?? "0") ?? 0) * 1000 / 8
+        StreamServer.padBytesPerSecond = padKbps * 1000 / 8
         var monitor: DLNALatency?
         var activeTV: TV?
         var startup: Task<Void, Never>?
@@ -77,7 +118,15 @@ enum Headless {
 
         startup = Task {
             guard !Task.isCancelled else { return }
-            do { try server.start(preferredPort: UInt16(value("--port") ?? "8090") ?? 8090) } catch {
+            let route = ip.flatMap(localIP(toward:)).flatMap { isPrivateIPv4($0) ? $0 : nil }
+            if ip != nil, route == nil {
+                let message = "Cannot find a local IPv4 address for the route to the TV. Check Wi-Fi and VPN settings."
+                log(message)
+                FileHandle.standardError.write(Data((message + "\n").utf8))
+                shutdown.request(1)
+                return
+            }
+            do { try server.start(preferredPort: port) } catch {
                 log("server: \(error.localizedDescription)")
                 shutdown.request(1)
                 return
@@ -90,7 +139,7 @@ enum Headless {
                 return
             }
             guard !Task.isCancelled else { return }
-            if let ip = value("--tv") {
+            if let ip, let me = route {
                 var tv: TV?
                 for attempt in 1...20 {
                     tv = await DLNA.probe(ip: ip)
@@ -112,7 +161,6 @@ enum Headless {
                     return
                 }
                 activeTV = tv
-                let me = localIP(toward: tv.ip) ?? "127.0.0.1"
                 let path = server.authorize(host: tv.ip)
                 guard await playWithRetry(tv, url: "http://\(me):\(server.port)\(path)") else {
                     if !Task.isCancelled { shutdown.request(1) }
@@ -120,8 +168,7 @@ enum Headless {
                 }
                 guard !Task.isCancelled else { return }
                 let m = DLNALatency(tv: tv, engine: engine, server: server, catchUp: args.contains("--catchup"),
-                                    target: Double(value("--target") ?? "1") ?? 1,
-                                    catchRate: Double(value("--catch-rate") ?? "0.85") ?? 0.85)
+                                    target: target, catchRate: catchRate)
                 m.start()
                 monitor = m
             } else {
@@ -129,7 +176,7 @@ enum Headless {
                 // the log masks the token.
                 print("stream for local testing: http://127.0.0.1:\(server.port)\(server.streamPath)")
             }
-            if let duration = Double(value("--duration") ?? "") {
+            if let duration {
                 do { try await Task.sleep(nanoseconds: UInt64(duration * 1e9)) } catch { return }
                 shutdown.request(0)
             }

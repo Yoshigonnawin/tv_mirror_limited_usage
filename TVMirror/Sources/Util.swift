@@ -155,6 +155,8 @@ func ipString(_ a: in_addr) -> String {
 }
 
 func isPrivateIPv4(_ ip: String) -> Bool {
+    var addr = in_addr()
+    guard inet_pton(AF_INET, ip, &addr) == 1 else { return false }
     let p = ip.split(separator: ".").compactMap { Int($0) }
     guard p.count == 4 else { return false }
     return p[0] == 10 || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && (16...31).contains(p[1]))
