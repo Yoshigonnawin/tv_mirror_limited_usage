@@ -258,13 +258,18 @@ enum DLNA {
     }
 
     static func isPlaying(_ tv: TV, uri: String) async -> Bool {
-        guard let c = tv.controlURL, await transportState(tv) == "PLAYING", !Task.isCancelled,
+        guard await transportState(tv) == "PLAYING", !Task.isCancelled else { return false }
+        return await currentURI(tv) == uri
+    }
+
+    static func currentURI(_ tv: TV) async -> String? {
+        guard let c = tv.controlURL,
               let xml = try? await soap(c, "GetMediaInfo", [("InstanceID", "0")], timeout: 1, session: telemetrySession),
               !Task.isCancelled,
               let doc = try? XMLDocument(data: Data(xml.utf8), options: [.nodeLoadExternalEntitiesNever]),
               let current = try? doc.nodes(forXPath: "//*[local-name()='CurrentURI']").first?.stringValue
-        else { return false }
-        return current == uri
+        else { return nil }
+        return current
     }
 
     static func xmlEscape(_ s: String) -> String {

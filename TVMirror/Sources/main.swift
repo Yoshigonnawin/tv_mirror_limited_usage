@@ -53,8 +53,12 @@ if args.contains("--help") || args.contains("-h") {
 } else if args.contains("--headless") || args.contains("--discover") {
     Headless.run(args)
 } else {
+    #if TVMIRROR_MENUBAR
+    MainActor.assumeIsolated { MenuBarApp.run() }
+    #else
     SessionLock.require()
     TVMirrorApp.main()
+    #endif
 }
 
 enum Headless {
@@ -250,7 +254,7 @@ enum Headless {
 }
 
 /// Watch signals and the shutdown deadline off the main queue, even if capture or display teardown stalls.
-private final class Shutdown {
+final class Shutdown {
     private let queue = DispatchQueue(label: "tvmirror.shutdown", qos: .userInitiated)
     private let cleanup: @MainActor (Int32) -> Void
     private var sources: [Int32: DispatchSourceSignal] = [:]

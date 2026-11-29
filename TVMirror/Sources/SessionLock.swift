@@ -24,10 +24,11 @@ enum LockFiles {
 
 enum SessionLock {
     private static let name = "stream.lock"
-    // Keep the descriptor open until process exit. Never unlink a flock file.
+    // Keep the descriptor open through cleanup. Never unlink a flock file.
     private static var descriptor: Int32?
 
     static func acquire() throws {
+        guard descriptor == nil else { throw Failure("TVMirror already owns a streaming session.") }
         guard let fd = try LockFiles.openFile(name, create: true) else { throw Failure("Missing \(name).") }
         var owned = false
         defer { if !owned { close(fd) } }
@@ -52,6 +53,13 @@ enum SessionLock {
             usleep(20_000)
         }
         throw Failure("Another TVMirror session holds \(name), but its owner could not be verified.")
+    }
+
+    // The menu process remains open while idle; headless still relies on process exit.
+    static func release() {
+        guard let fd = descriptor else { return }
+        descriptor = nil
+        close(fd)
     }
 
     static func currentOwner() throws -> ProcessIdentity.Instance? {

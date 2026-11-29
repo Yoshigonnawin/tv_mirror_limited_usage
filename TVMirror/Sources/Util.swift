@@ -25,7 +25,8 @@ final class Log {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         // TVMIRROR_LOG — a separate log file (for test instances, so they don't overwrite the app's log)
         fileURL = ProcessInfo.processInfo.environment["TVMIRROR_LOG"].map { URL(fileURLWithPath: $0) }
-            ?? dir.appendingPathComponent("TVMirror.log")
+            ?? dir.appendingPathComponent(Bundle.main.object(forInfoDictionaryKey: "TVMirrorMenu") as? Bool == true
+                                          ? "TVMirrorMenu.log" : "TVMirror.log")
         FileManager.default.createFile(atPath: fileURL.path, contents: nil)
         handle = try? FileHandle(forWritingTo: fileURL)
     }
@@ -145,6 +146,7 @@ struct LANInterface {
     let name: String
     let addr: in_addr
     let ip: String
+    let mask: UInt32
 }
 
 func ipString(_ a: in_addr) -> String {
@@ -180,7 +182,9 @@ func lanInterfaces() -> [LANInterface] {
         let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
         let ip = ipString(sin.sin_addr)
         guard isPrivateIPv4(ip) else { continue }
-        res.append(LANInterface(name: name, addr: sin.sin_addr, ip: ip))
+        guard let netmask = ifa.ifa_netmask else { continue }
+        let mask = netmask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+        res.append(LANInterface(name: name, addr: sin.sin_addr, ip: ip, mask: mask))
     }
     return res.sorted { a, b in a.name == "en0" && b.name != "en0" }
 }
@@ -196,8 +200,15 @@ func sockaddrIn(_ ip: String, _ port: UInt16) -> sockaddr_in {
 
 /// The Mac's address that can see the given host (so the TV can reach us).
 func localIP(toward host: String) -> String? {
+    guard isPrivateIPv4(host) else { return nil }
+    let interfaces = lanInterfaces()
+    let destination = sockaddrIn(host, 9).sin_addr.s_addr
+    // If a VPN intercepts the socket route, use a directly connected LAN subnet,
+    // not an arbitrary en0 address. Prefer the most specific matching subnet.
+    let direct = interfaces.filter { $0.mask != 0 && ($0.addr.s_addr & $0.mask) == (destination & $0.mask) }
+        .max { $0.mask.nonzeroBitCount < $1.mask.nonzeroBitCount }
     let fd = socket(AF_INET, SOCK_DGRAM, 0)
-    guard fd >= 0 else { return nil }
+    guard fd >= 0 else { return direct?.ip }
     defer { close(fd) }
     var dst = sockaddrIn(host, 9)
     let ok = withUnsafePointer(to: &dst) {
@@ -205,16 +216,15 @@ func localIP(toward host: String) -> String? {
             connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
         }
     }
-    guard ok else { return lanInterfaces().first?.ip }
+    guard ok else { return direct?.ip }
     var me = sockaddr_in()
     var len = socklen_t(MemoryLayout<sockaddr_in>.size)
     let got = withUnsafeMutablePointer(to: &me) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) == 0 }
     }
-    guard got else { return nil }
+    guard got else { return direct?.ip }
     let ip = ipString(me.sin_addr)
-    // If the route goes into a VPN tunnel, use the Wi-Fi address.
-    return isPrivateIPv4(ip) ? ip : (lanInterfaces().first?.ip ?? ip)
+    return interfaces.contains(where: { $0.ip == ip }) ? ip : direct?.ip
 }
 
 /// URLSession without the system proxy: VPN clients like to set an HTTP proxy,
