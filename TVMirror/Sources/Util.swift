@@ -52,7 +52,7 @@ final class Log {
 
 func log(_ msg: String) { Log.shared.write(msg) }
 
-/// Masks what could identify the user before a line reaches the log, so the log can be shared in a bug report:
+/// Best-effort masking of identifying details. Review logs before sharing them:
 /// IP addresses (a home-network address keeps only its last number — enough to tell the TV from the Mac),
 /// the stream token, the home folder, the account and computer names, and TV names seen during discovery.
 enum Redact {
