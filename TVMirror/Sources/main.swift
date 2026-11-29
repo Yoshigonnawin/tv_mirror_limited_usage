@@ -12,6 +12,7 @@ if args.contains("--help") || args.contains("-h") {
     Usage:
       TVMirror --help
       TVMirror --discover
+      TVMirror --check-stream-lock [hold-seconds]
       TVMirror --headless --tv <private IPv4> [--extend] [--height 1080] [--fps 60]
                [--pad-kbps 8000] [--catchup --target 0.8 --catch-rate 0.85]
       TVMirror --headless --test-pattern [--port 8090] [--no-audio] [--duration 20]
@@ -19,10 +20,28 @@ if args.contains("--help") || args.contains("-h") {
     --extend creates a second display; without it TVMirror mirrors the Mac screen.
     --catchup can mute audio while reducing the TV's buffer.
     Without --tv, --headless serves a stream for local testing.
+    --check-stream-lock only acquires the session lock; it does not capture or start networking.
     """)
+} else if args.dropFirst().first == "--pidpath" {
+    guard args.count == 3, let pid = pid_t(args[2]), pid > 0 else { exit(2) }
+    switch ProcessIdentity.lookup(pid) {
+    case .found(let process): print(process.path)
+    case .absent: exit(1)
+    case .unknown: exit(3)
+    }
+} else if args.dropFirst().first == "--check-stream-lock" {
+    guard args.count <= 3, let seconds = UInt32(args.count == 3 ? args[2] : "0"), seconds <= 60 else {
+        stderrLine("--check-stream-lock takes an optional hold time of 0…60 seconds.")
+        exit(2)
+    }
+    SessionLock.require()
+    print("TVMirror stream lock acquired")
+    fflush(stdout)
+    sleep(seconds)
 } else if args.contains("--headless") || args.contains("--discover") {
     Headless.run(args)
 } else {
+    SessionLock.require()
     TVMirrorApp.main()
 }
 
@@ -48,7 +67,7 @@ enum Headless {
             return args[i + 1]
         }
         func argumentError(_ message: String) -> Never {
-            FileHandle.standardError.write(Data((message + "\n").utf8))
+            stderrLine(message)
             exit(2)
         }
         func bounded<T: Comparable>(_ flag: String, _ fallback: T, _ range: ClosedRange<T>,
@@ -74,6 +93,7 @@ enum Headless {
         let catchRate = bounded("--catch-rate", 0.85, 0.1...1.0, { Double($0) })
         let height = bounded("--height", 1080, 16...2160, { Int($0) })
         let width = args.contains("--width") ? bounded("--width", 1920, 16...4096, { Int($0) }) : nil
+        SessionLock.require()
 
         let server = StreamServer()
         let engine = Engine(server: server)
@@ -122,7 +142,7 @@ enum Headless {
             if ip != nil, route == nil {
                 let message = "Cannot find a local IPv4 address for the route to the TV. Check Wi-Fi and VPN settings."
                 log(message)
-                FileHandle.standardError.write(Data((message + "\n").utf8))
+                stderrLine(message)
                 shutdown.request(1)
                 return
             }
