@@ -217,11 +217,11 @@ func localIP(toward host: String) -> String? {
 
 /// URLSession without the system proxy: VPN clients like to set an HTTP proxy,
 /// but requests to the TV must go directly over the local network.
-func directSession(timeout: Double = 4, delegate: URLSessionDelegate? = nil) -> URLSession {
+func directSession(timeout: Double = 4, resourceTimeout: Double? = nil, delegate: URLSessionDelegate? = nil) -> URLSession {
     let c = URLSessionConfiguration.ephemeral
     c.connectionProxyDictionary = [:]
     c.timeoutIntervalForRequest = timeout
-    c.timeoutIntervalForResource = timeout * 2
+    c.timeoutIntervalForResource = resourceTimeout ?? timeout * 2
     c.requestCachePolicy = .reloadIgnoringLocalCacheData
     return URLSession(configuration: c, delegate: delegate, delegateQueue: nil)
 }

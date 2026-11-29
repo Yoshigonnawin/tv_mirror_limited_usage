@@ -19,6 +19,8 @@ struct TV: Identifiable, Hashable, Codable {
 /// TV discovery (SSDP) and control of the TV's DLNA player (UPnP AVTransport).
 enum DLNA {
     static let avt = "urn:schemas-upnp-org:service:AVTransport:1"
+    private static let stopTimeout = 3.0
+    private static let stopSession = directSession(timeout: stopTimeout, resourceTimeout: stopTimeout, delegate: NoRedirects())
 
     struct SoapError: LocalizedError {
         let text: String
@@ -186,7 +188,8 @@ enum DLNA {
     // MARK: SOAP
 
     @discardableResult
-    static func soap(_ control: String, _ action: String, _ args: [(String, String)], timeout: Double = 5) async throws -> String {
+    static func soap(_ control: String, _ action: String, _ args: [(String, String)],
+                     timeout: Double = 5, session: URLSession = Net.session) async throws -> String {
         let inner = args.map { "<\($0.0)>\(xmlEscape($0.1))</\($0.0)>" }.joined()
         let body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
             "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">" +
@@ -198,7 +201,7 @@ enum DLNA {
         req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
         req.setValue("\"\(avt)#\(action)\"", forHTTPHeaderField: "SOAPAction")
         req.timeoutInterval = timeout
-        let (data, resp) = try await Net.session.data(for: req)
+        let (data, resp) = try await session.data(for: req)
         let text = String(decoding: data, as: UTF8.self)
         if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
             throw SoapError(text: tr("the TV rejected \(action): HTTP \(http.statusCode) \(text.prefix(200))", "ТВ отклонил \(action): HTTP \(http.statusCode) \(text.prefix(200))"))
@@ -215,7 +218,9 @@ enum DLNA {
 
     static func play(_ tv: TV, url: String) async throws {
         guard let c = tv.controlURL else { throw SoapError(text: tr("no DLNA player found on this TV", "у этого ТВ не найден DLNA-плеер")) }
-        _ = try? await soap(c, "Stop", [("InstanceID", "0")], timeout: 3)
+        try Task.checkCancellation()
+        _ = try? await soap(c, "Stop", [("InstanceID", "0")], timeout: stopTimeout, session: stopSession)
+        try Task.checkCancellation()
         try await soap(c, "SetAVTransportURI", [("InstanceID", "0"), ("CurrentURI", url), ("CurrentURIMetaData", didl(url))])
         try await Task.sleep(nanoseconds: 500_000_000)
         try await soap(c, "Play", [("InstanceID", "0"), ("Speed", "1")])
@@ -224,7 +229,11 @@ enum DLNA {
 
     static func stop(_ tv: TV) async {
         guard let c = tv.controlURL else { return }
-        _ = try? await soap(c, "Stop", [("InstanceID", "0")], timeout: 3)
+        do {
+            try await soap(c, "Stop", [("InstanceID", "0")], timeout: stopTimeout, session: stopSession)
+        } catch {
+            log("DLNA Stop: \(error.localizedDescription)")
+        }
     }
 
     /// The TV's playback position in seconds (RelTime; Samsung reports it with millisecond precision).

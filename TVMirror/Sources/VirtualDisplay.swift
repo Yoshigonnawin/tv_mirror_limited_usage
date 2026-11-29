@@ -34,6 +34,7 @@ final class VirtualDisplay {
     static func create(width: Int = 1920, height: Int = 1080, name: String = "TVMirror") async throws -> VirtualDisplay {
         var identity = UserDefaults.standard.array(forKey: identityKey) as? [Int]
         for attempt in 1...3 {
+            try Task.checkCancellation()
             let ids = identity ?? [Int.random(in: 0x1000...0xEFFF), Int.random(in: 0x1000...0xEFFF), Int.random(in: 1...0x7FFF_FFFF)]
             let created: (Any, CGDirectDisplayID)? = await MainActor.run {
                 var id: CGDirectDisplayID = 0
@@ -49,8 +50,9 @@ final class VirtualDisplay {
                 log("second display: monitor \(width)×\(height) on, id \(id), attempt \(attempt)")
                 return vd
             }
-            log("second display: monitor id \(id) did not turn on — retrying with a new identity")
             await MainActor.run { vd.close() }
+            try Task.checkCancellation()
+            log("second display: monitor id \(id) did not turn on — retrying with a new identity")
             identity = nil
             UserDefaults.standard.removeObject(forKey: identityKey)
         }
@@ -60,7 +62,7 @@ final class VirtualDisplay {
     /// CGGetActiveDisplayList also refreshes the process's display cache — without it the new monitor is "not visible".
     private static func waitActive(_ id: CGDirectDisplayID, timeout: Double) async -> Bool {
         let deadline = now() + timeout
-        while now() < deadline {
+        while !Task.isCancelled, now() < deadline {
             var list = [CGDirectDisplayID](repeating: 0, count: 32)
             var n: UInt32 = 0
             CGGetActiveDisplayList(32, &list, &n)

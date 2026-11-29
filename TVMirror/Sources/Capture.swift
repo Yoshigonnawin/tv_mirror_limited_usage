@@ -64,15 +64,17 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
         if let audioQueue { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }
-        try await s.startCapture()
         stream = s
+        try await s.startCapture()
         log("capture: display \(display.displayID) \(display.width)×\(display.height) → \(width)×\(height), audio: \(audioQueue != nil ? "yes" : "no")")
     }
 
-    func stop() {
+    func stop() async {
         guard let s = stream else { return }
         stream = nil
-        s.stopCapture { _ in }
+        do { try await s.stopCapture() } catch {
+            log("could not stop screen capture: \(error.localizedDescription)")
+        }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {

@@ -44,6 +44,8 @@ final class Engine {
 
     private var capture: ScreenCapture?
     private var virtualDisplay: VirtualDisplay?
+    @MainActor private var startTask: Task<Void, Error>?
+    @MainActor private var stopTask: Task<Void, Never>?
     private var pattern: TestPattern?
     private var video: VideoEncoder?
     private var audio: AudioEncoder?
@@ -114,8 +116,30 @@ final class Engine {
 
     // MARK: start / stop
 
+    @MainActor
     func start(_ cfg: StreamConfig) async throws {
-        guard !running else { return }
+        await stopTask?.value
+        try Task.checkCancellation()
+        guard !running, startTask == nil else { return }
+        let task = Task { try await startCapture(cfg) }
+        startTask = task
+        defer { startTask = nil }
+        do {
+            try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            try Task.checkCancellation()
+        } catch {
+            await stopAndWait()
+            throw error
+        }
+    }
+
+    @MainActor
+    private func startCapture(_ cfg: StreamConfig) async throws {
+        try Task.checkCancellation()
         config = cfg
         var displayID = cfg.displayID
         if cfg.extend && !cfg.testPattern {
@@ -123,13 +147,9 @@ final class Engine {
             virtualDisplay = vd
             displayID = vd.displayID
         }
-        let display: SCDisplay?
-        do {
-            display = cfg.testPattern ? nil : try await ScreenCapture.display(id: displayID, waitFor: cfg.extend ? 4 : 0)
-        } catch {
-            releaseVirtualDisplay()
-            throw error
-        }
+        try Task.checkCancellation()
+        let display = cfg.testPattern ? nil : try await ScreenCapture.display(id: displayID, waitFor: cfg.extend ? 4 : 0)
+        try Task.checkCancellation()
         if let display {
             (width, height) = ScreenCapture.outputSize(for: display, height: cfg.height)
         } else {
@@ -161,16 +181,16 @@ final class Engine {
                     self.pushAudio(s, wall: CMSampleBufferGetPresentationTimeStamp(sb).seconds, to: a)
                 }
             }
-            c.onError = { [weak self] e in
-                DispatchQueue.main.async { self?.stop(reason: tr("screen capture was interrupted: \(e.localizedDescription)", "захват экрана прервался: \(e.localizedDescription)")) }
+            c.onError = { [weak self, weak c] e in
+                DispatchQueue.main.async {
+                    guard let self, let c, self.capture === c else { return }
+                    self.stop(reason: tr("screen capture was interrupted: \(e.localizedDescription)",
+                                         "захват экрана прервался: \(e.localizedDescription)"))
+                }
             }
             capture = c
-            do {
-                try await c.start(display: display, width: width, height: height, fps: cfg.fps, audioQueue: a?.queue)
-            } catch {
-                stop(reason: nil)
-                throw error
-            }
+            try await c.start(display: display, width: width, height: height, fps: cfg.fps, audioQueue: a?.queue)
+            try Task.checkCancellation()
         } else {
             let p = TestPattern(width: width, height: height, fps: cfg.fps)
             p.driven = true   // frames are drawn from the encoder's frame number — no duplicates or skips
@@ -212,32 +232,48 @@ final class Engine {
         a.push(r == 1 ? s : resampleStereo(s, rate: r), at: Int64((m * Double(AudioEncoder.rate)).rounded()))
     }
 
+    @MainActor
     func stop(reason: String? = nil) {
+        guard stopTask == nil, running || startTask != nil || virtualDisplay != nil else { return }
+        let starting = startTask
+        starting?.cancel()
+        stopTask = Task {
+            // ScreenCaptureKit may still be starting: do not tear down the display under it.
+            _ = await starting?.result
+            stopEncoding()
+            await capture?.stop()
+            capture = nil
+            virtualDisplay?.close()
+            virtualDisplay = nil
+            stopTask = nil
+            log("streaming stopped")
+        }
+        if let reason {
+            log(reason)
+            onStopped?(reason)
+        }
+    }
+
+    @MainActor
+    func stopAndWait() async {
+        stop()
+        await stopTask?.value
+    }
+
+    private func stopEncoding() {
         lock.lock()
-        guard running else { lock.unlock(); return }
         running = false
         lock.unlock()
         frameTimer?.cancel(); frameTimer = nil
         audioTimer?.cancel(); audioTimer = nil
-        capture?.stop(); capture = nil
-        pattern?.stop(); pattern = nil
-        releaseVirtualDisplay()
+        pattern?.stop()
         encodeQueue.sync {}
         video?.invalidate()
         lock.lock()
-        video = nil; audio = nil; ts = nil; latest = nil
+        video = nil; audio = nil; ts = nil; latest = nil; pattern = nil
         lock.unlock()
         server.streamStopped()
         if sleepAssertion != 0 { IOPMAssertionRelease(sleepAssertion); sleepAssertion = 0 }
-        log("streaming stopped" + (reason.map { ": \($0)" } ?? ""))
-        if let reason { onStopped?(reason) }
-    }
-
-    /// The monitor is removed on the main thread once capture has stopped.
-    private func releaseVirtualDisplay() {
-        guard let vd = virtualDisplay else { return }
-        virtualDisplay = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { vd.close() }
     }
 
     private func setLatest(_ pb: CVPixelBuffer) {
