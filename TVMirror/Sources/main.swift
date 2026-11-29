@@ -106,20 +106,24 @@ enum Headless {
                     shutdown.request(1)
                     return
                 }
+                guard tv.controlURL != nil else {
+                    log("TV \(ip) responded, but no DLNA player was found.")
+                    shutdown.request(1)
+                    return
+                }
                 activeTV = tv
                 let me = localIP(toward: tv.ip) ?? "127.0.0.1"
                 let path = server.authorize(host: tv.ip)
-                do {
-                    try await DLNA.play(tv, url: "http://\(me):\(server.port)\(path)")
-                    guard !Task.isCancelled else { return }
-                    let m = DLNALatency(tv: tv, engine: engine, server: server, catchUp: args.contains("--catchup"),
-                                        target: Double(value("--target") ?? "1") ?? 1,
-                                        catchRate: Double(value("--catch-rate") ?? "0.85") ?? 0.85)
-                    m.start()
-                    monitor = m
-                } catch {
-                    if !Task.isCancelled { log("TV: \(error.localizedDescription)") }
+                guard await playWithRetry(tv, url: "http://\(me):\(server.port)\(path)") else {
+                    if !Task.isCancelled { shutdown.request(1) }
+                    return
                 }
+                guard !Task.isCancelled else { return }
+                let m = DLNALatency(tv: tv, engine: engine, server: server, catchUp: args.contains("--catchup"),
+                                    target: Double(value("--target") ?? "1") ?? 1,
+                                    catchRate: Double(value("--catch-rate") ?? "0.85") ?? 0.85)
+                m.start()
+                monitor = m
             } else {
                 // no TV — only this Mac may read the stream (ffprobe, VLC). Printed straight to the terminal:
                 // the log masks the token.
@@ -139,6 +143,30 @@ enum Headless {
             log(s)
         }
         stat.resume()
+    }
+
+    private static func playWithRetry(_ tv: TV, url: String) async -> Bool {
+        for attempt in 1...3 {
+            do {
+                try await DLNA.play(tv, url: url)
+                return true
+            } catch {
+                guard !Task.isCancelled else { return false }
+                log("DLNA Play attempt \(attempt)/3 failed: \(error.localizedDescription)")
+                if attempt < 3 {
+                    do { try await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000) } catch { return false }
+                }
+                // A lost SOAP response doesn't prove Play failed. Never send a retry's Stop
+                // if the renderer confirms it is already playing this exact stream.
+                if await DLNA.isPlaying(tv, uri: url) {
+                    log("DLNA: playback of this session was confirmed after a SOAP error")
+                    return true
+                }
+                guard !Task.isCancelled else { return false }
+            }
+        }
+        log("DLNA: 3 SOAP attempts failed and playback of this session could not be confirmed. Stopping capture.")
+        return false
     }
 }
 

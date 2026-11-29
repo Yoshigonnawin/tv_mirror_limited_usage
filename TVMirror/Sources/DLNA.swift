@@ -21,6 +21,7 @@ enum DLNA {
     static let avt = "urn:schemas-upnp-org:service:AVTransport:1"
     private static let stopTimeout = 3.0
     private static let stopSession = directSession(timeout: stopTimeout, resourceTimeout: stopTimeout, delegate: NoRedirects())
+    private static let telemetrySession = directSession(timeout: 1, resourceTimeout: 1, delegate: NoRedirects())
 
     struct SoapError: LocalizedError {
         let text: String
@@ -247,10 +248,21 @@ enum DLNA {
     }
 
     static func transportState(_ tv: TV) async -> String? {
-        guard let c = tv.controlURL, let xml = try? await soap(c, "GetTransportInfo", [("InstanceID", "0")], timeout: 1),
+        guard let c = tv.controlURL, let xml = try? await soap(c, "GetTransportInfo", [("InstanceID", "0")],
+                                                            timeout: 1, session: telemetrySession),
               let r = xml.range(of: "<CurrentTransportState>"),
               let e = xml.range(of: "</CurrentTransportState>", range: r.upperBound..<xml.endIndex) else { return nil }
         return String(xml[r.upperBound..<e.lowerBound])
+    }
+
+    static func isPlaying(_ tv: TV, uri: String) async -> Bool {
+        guard let c = tv.controlURL, await transportState(tv) == "PLAYING", !Task.isCancelled,
+              let xml = try? await soap(c, "GetMediaInfo", [("InstanceID", "0")], timeout: 1, session: telemetrySession),
+              !Task.isCancelled,
+              let doc = try? XMLDocument(data: Data(xml.utf8), options: [.nodeLoadExternalEntitiesNever]),
+              let current = try? doc.nodes(forXPath: "//*[local-name()='CurrentURI']").first?.stringValue
+        else { return false }
+        return current == uri
     }
 
     static func xmlEscape(_ s: String) -> String {
