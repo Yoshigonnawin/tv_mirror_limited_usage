@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import ScreenCaptureKit
 
 enum ViewingPreset: String {
     case kino, interactive
@@ -120,7 +122,16 @@ final class MenuStream {
                 try await Task.detached { try server.start() }.value
                 try Task.checkCancellation()
                 StreamServer.padBytesPerSecond = ViewingPreset.padKbps * 1000 / 8
-                try await s.engine.start(preset.config(extend: extend))
+                do {
+                    try await s.engine.start(preset.config(extend: extend))
+                } catch {
+                    try Task.checkCancellation()
+                    if (error as NSError).domain == SCStreamErrorDomain && !CGPreflightScreenCaptureAccess() {
+                        CGRequestScreenCaptureAccess()
+                        throw Failure("Разрешите TVMirror Menu запись экрана и системного аудио, затем перезапустите приложение.")
+                    }
+                    throw error
+                }
                 try Task.checkCancellation()
                 let path = s.server.authorize(host: tv.ip)
                 let uri = "http://\(address):\(s.server.port)\(path)"
