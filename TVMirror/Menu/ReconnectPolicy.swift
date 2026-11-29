@@ -17,25 +17,41 @@ struct ReconnectPolicy {
     private(set) var attempts = 0
     private var generation = 0
     private var explicit = false
+    private var connectedSince: Double?
 
     mutating func begin(now: Double, hasClient: Bool) {
         generation += 1
         attempts = 0
         explicit = false
+        connectedSince = hasClient ? now : nil
         state = hasClient ? .connected : .scheduled(now + Self.grace)
     }
 
     mutating func clientChanged(now: Double, hasClient: Bool) {
         if state == .stopped { return }
         if hasClient, state != .connected {
-            begin(now: now, hasClient: true)
+            generation += 1
+            explicit = false
+            connectedSince = now
+            state = .connected
         } else if !hasClient, state == .connected {
-            begin(now: now, hasClient: false)
+            generation += 1
+            if let since = connectedSince, now - since >= Self.grace { attempts = 0 }
+            connectedSince = nil
+            // A renderer that opens and immediately closes after each Play must not
+            // receive an unlimited series of fresh retry budgets.
+            if attempts > Self.backoff.count {
+                state = .manual(.attemptsExhausted)
+            } else {
+                let backoff = attempts == 0 ? 0 : Self.backoff[attempts - 1]
+                state = .scheduled(now + max(Self.grace, backoff))
+            }
         }
     }
 
     mutating func stop() {
         generation += 1
+        connectedSince = nil
         state = .stopped
     }
 

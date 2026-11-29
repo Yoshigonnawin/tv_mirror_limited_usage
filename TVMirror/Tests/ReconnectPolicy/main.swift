@@ -21,8 +21,8 @@ policy.clientChanged(now: 16.2, hasClient: false)
 precondition(policy.observed(.playingOurURI, ticket: resumed, now: 16.3) == .wait, "stale probe")
 print("Dropped connection: wait, single guarded resume, backoff; a live client cancels stale work")
 
-let remoteStop = policy.next(now: 19.8)!
-precondition(policy.observed(.stoppedOrOtherSource, ticket: remoteStop, now: 20) == .offerManual)
+let remoteStop = policy.next(now: 20.3)!
+precondition(policy.observed(.stoppedOrOtherSource, ticket: remoteStop, now: 20.4) == .offerManual)
 precondition(policy.next(now: 30) == nil)
 policy.requestManual(now: 31)
 precondition(policy.next(now: 31)?.explicitlyRequested == true)
@@ -38,3 +38,16 @@ for time in [44.0, 46.0, 50.0] {
 }
 precondition(policy.attempts == 3 && policy.next(now: 100) == nil)
 print("TV off: only three observation attempts, no SOAP Play, offer manual reconnect")
+
+policy.begin(now: 100, hasClient: false)
+for time in [104.0, 109.0, 115.0] {
+    let retry = policy.next(now: time)!
+    precondition(policy.observed(.playingOurURI, ticket: retry, now: time) == .playCurrentURI)
+    policy.clientChanged(now: time + 0.1, hasClient: true)
+    policy.clientChanged(now: time + 0.2, hasClient: false)
+}
+precondition(policy.state == .manual(.attemptsExhausted) && policy.next(now: 140) == nil)
+policy.clientChanged(now: 141, hasClient: true)
+policy.clientChanged(now: 145, hasClient: false)
+precondition(policy.attempts == 0 && policy.next(now: 149) != nil)
+print("Short-lived GETs do not reset the retry budget; stable playback starts a new budget")

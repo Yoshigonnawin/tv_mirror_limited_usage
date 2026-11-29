@@ -157,7 +157,7 @@ final class MenuStream {
                 onResult?(s.preset.title, "Телевизор читает поток")
             }
         } else if phase == .playing {
-            show(.waiting, "Телевизор отключился")
+            showRecovery(s)
         }
     }
 
