@@ -2,6 +2,48 @@ import CoreGraphics
 
 /// Geometry is in the WindowServer/Quartz coordinate space (origin at top left).
 enum DockRepairPolicy {
+    struct Surface {
+        let bounds: CGRect
+        let visible: Bool
+    }
+
+    /// nil is uncertainty, not evidence that the panel is missing.
+    static func observedPlacement(_ surfaces: [Surface], screens: [CGDirectDisplayID: CGRect]) -> Set<CGDirectDisplayID>? {
+        guard !surfaces.isEmpty, !screens.isEmpty,
+              screens.values.allSatisfy({ !$0.isEmpty && !$0.isInfinite }),
+              surfaces.allSatisfy({ !$0.bounds.isEmpty && !$0.bounds.isInfinite }) else { return nil }
+        let located = placement(strips: surfaces.filter(\.visible).map(\.bounds), screens: screens)
+        if located.count > 1 { return nil }
+        for surface in surfaces {
+            if surface.visible, screens.values.contains(where: { matchesEdge(surface.bounds, of: $0) }) { continue }
+            for screen in screens.values {
+                let overlap = surface.bounds.intersection(screen)
+                guard !overlap.isEmpty else { continue }
+                // The display-sized tracking surface is not the panel. A
+                // smaller unclassified/fading surface could be a moving panel.
+                guard overlap.width >= 0.9 * screen.width, overlap.height >= 0.9 * screen.height,
+                      surface.bounds.width <= 1.1 * screen.width, surface.bounds.height <= 1.1 * screen.height
+                else { return nil }
+            }
+        }
+        return located
+    }
+
+    struct Absence {
+        enum Decision { case wait, returned, ambiguous, restart }
+        private var last: Double?
+        private var count = 0
+
+        mutating func observe(_ location: Set<CGDirectDisplayID>?, at time: Double) -> Decision {
+            guard let location else { return .ambiguous }
+            if !location.isEmpty { return .returned }
+            if let last, time - last < 0.25 { return .wait }
+            last = time
+            count += 1
+            return count >= 3 ? .restart : .wait
+        }
+    }
+
     static func placement(strips: [CGRect], screens: [CGDirectDisplayID: CGRect]) -> Set<CGDirectDisplayID> {
         Set(screens.compactMap { id, screen in
             strips.contains(where: { matchesEdge($0, of: screen) }) ? id : nil

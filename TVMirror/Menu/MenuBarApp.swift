@@ -23,6 +23,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private weak var menuVolume: TVVolumeView?
     private var mediaTapFailed = false
     private var mediaKeysActive = false
+    private var offerDockRestart = false
     private var recentActions: [IssueReport.Action] = []
     private var recentErrors: [String] = []
     private var deviceNames: Set<String> = []
@@ -85,9 +86,11 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if self.repairDockAfterStop {
                     repair = DockRepair.prepare(virtual: id, allowed: { [weak self] in
                         self?.quitting == false && self?.repairDockAfterStop == true
-                    }, report: { [weak self] result in self?.record("Dock", result) })
+                    }, report: { [weak self] result in self?.record("Dock", result) },
+                       offerManual: { [weak self] in self?.showDockRestart() })
                 } else {
                     self.record("Dock", "Пропуск: восстановление отключено")
+                    self.showDockRestart()
                     repair = nil
                 }
             } else {
@@ -238,7 +241,8 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             audioStatus: audio.status.title,
                             restoreTitle: audio.hasJournal ? (audio.status == .needsAttention ? "Вернуть звук Mac — Повторить" : "Вернуть звук Mac") : nil,
                             tvAudio: stream.tvAudio.state, mediaKeys: wantsMediaKeys, mediaKeyHint: mediaKeyHint,
-                            loginEnabled: loginEnabled, repairDock: repairDockAfterStop, quitting: quitting)
+                            loginEnabled: loginEnabled, repairDock: repairDockAfterStop,
+                            offerDockRestart: offerDockRestart, quitting: quitting)
     }
 
     private func updateStatus() {
@@ -324,6 +328,9 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(menu, "Что-то не работает…", #selector(reportIssue), enabled: !state.quitting)
         add(menu, "Показать отчёты в Finder", #selector(showReports))
         add(menu, Self.repairDockTitle, #selector(toggleDockRepair), checked: state.repairDock, enabled: !state.quitting)
+        if state.offerDockRestart {
+            add(menu, "Перезапустить Dock", #selector(restartDock), enabled: state.canStart)
+        }
         add(menu, "Запускать при входе", #selector(toggleLogin), checked: state.loginEnabled)
         add(menu, "Выйти", #selector(quit), enabled: !state.quitting)
     }
@@ -384,6 +391,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func stop() {
         guard stream.session != nil, stream.phase != .stopping, !quitting else { return }
         record("Стоп", "Запрошена остановка")
+        offerDockRestart = false
         stream.stop(repairDock: true)
     }
 
@@ -392,6 +400,25 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let enabled = !repairDockAfterStop
         defaults.set(enabled, forKey: "menu.repairDockAfterStop")
         record("Dock", enabled ? "Восстановление после Стоп включено" : "Восстановление после Стоп выключено")
+        updateStatus()
+    }
+
+    private func showDockRestart() {
+        offerDockRestart = true
+        updateStatus()
+    }
+
+    @objc func restartDock() {
+        guard offerDockRestart, stream.session == nil, !quitting else { return }
+        let alert = NSAlert()
+        alert.messageText = "Перезапустить Dock?"
+        alert.informativeText = "Панель Dock на короткое время исчезнет. Её настройки не изменятся."
+        alert.addButton(withTitle: "Перезапустить Dock")
+        alert.addButton(withTitle: "Отмена")
+        guard runModal(alert) == .alertFirstButtonReturn, stream.session == nil, !quitting else { return }
+        let result = DockRepair.restart()
+        record("Dock", "Ручной перезапуск: \(result.message)")
+        offerDockRestart = !result.sent
         updateStatus()
     }
 

@@ -32,27 +32,36 @@ enum DockRepair {
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]], !windows.isEmpty else { return nil }
         let level = Int(CGWindowLevelForKey(.dockWindow))
-        let strips = windows.compactMap { window -> CGRect? in
-            guard window[kCGWindowOwnerPID as String] as? pid_t == dock.pid,
-                  window[kCGWindowLayer as String] as? Int == level,
-                  let alpha = window[kCGWindowAlpha as String] as? Double, alpha > 0,
-                  let bounds = window[kCGWindowBounds as String] as? [String: Any] else { return nil }
-            return CGRect(dictionaryRepresentation: bounds as CFDictionary)
+        var surfaces: [DockRepairPolicy.Surface] = []
+        for window in windows where window[kCGWindowOwnerPID as String] as? pid_t == dock.pid {
+            guard let layer = window[kCGWindowLayer as String] as? Int else { return nil }
+            guard layer == level else { continue }
+            guard let alpha = window[kCGWindowAlpha as String] as? Double,
+                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
+            surfaces.append(.init(bounds: rect, visible: alpha > 0))
         }
-        return DockRepairPolicy.placement(strips: strips, screens: Dictionary(uniqueKeysWithValues:
+        return DockRepairPolicy.observedPlacement(surfaces, screens: Dictionary(uniqueKeysWithValues:
             displays.map { ($0, CGDisplayBounds($0)) }))
     }
 
     static func prepare(virtual: CGDirectDisplayID, allowed: @escaping @MainActor () -> Bool,
-                        report: @escaping @MainActor (String) -> Void) -> (@MainActor () async -> Void)? {
+                        report: @escaping @MainActor (String) -> Void,
+                        offerManual: @escaping @MainActor () -> Void) -> (@MainActor () async -> Void)? {
         guard let dock = instance(), let active = screens(online: false), active.contains(virtual),
-              placement(dock, displays: active) == [virtual] else {
+              let location = placement(dock, displays: active), !location.isEmpty else {
             report("Пропуск: Dock на виртуальном экране не подтверждён")
+            offerManual()
+            return nil
+        }
+        guard location == [virtual] else {
+            report("Dock был на другом экране; перезапуск не нужен")
             return nil
         }
         return {
             var removal = DockRepairPolicy.Removal(virtual: virtual)
-            let deadline = now() + 2
+            var absence = DockRepairPolicy.Absence()
+            let deadline = now() + 3
             while now() < deadline {
                 guard allowed(), !Task.isCancelled else {
                     report("Пропуск: восстановление отменено")
@@ -60,34 +69,49 @@ enum DockRepair {
                 }
                 let sample = topology()
                 if removal.stable(sample, at: now()), let sample {
-                    guard let location = placement(dock, displays: sample.active), topology() == sample else {
-                        report("Пропуск: состояние Dock или экранов не удалось проверить")
-                        return
-                    }
-                    if !location.isEmpty {
-                        report("Dock уже на оставшемся экране; перезапуск не нужен")
-                        return
-                    }
                     let presentation = NSApp.currentSystemPresentationOptions
                     guard !presentation.contains(.hideDock), !presentation.contains(.autoHideDock) else {
                         report("Пропуск: текущий режим macOS скрывает Dock")
+                        offerManual()
                         return
                     }
-                    // lookup validates the UID, executable and start time again.
-                    guard instance() == dock else {
-                        report("Пропуск: экземпляр Dock уже сменился или недоступен")
+                    let location = placement(dock, displays: sample.active)
+                    guard topology() == sample else {
+                        report("Пропуск: конфигурация экранов снова изменилась")
+                        offerManual()
                         return
                     }
-                    if kill(dock.pid, SIGTERM) == 0 {
-                        report("Отправлен SIGTERM системному Dock после удаления виртуального экрана")
-                    } else {
-                        report("Ошибка: SIGTERM для Dock не отправлен (код \(errno))")
+                    switch absence.observe(location, at: now()) {
+                    case .wait: break
+                    case .returned:
+                        report("Dock уже на оставшемся экране; перезапуск не нужен")
+                        return
+                    case .ambiguous:
+                        report("Пропуск: снимок Dock неоднозначен")
+                        offerManual()
+                        return
+                    case .restart:
+                        let result = restart(expected: dock)
+                        report(result.message)
+                        if !result.sent { offerManual() }
+                        return
                     }
-                    return // Once per Stop; no SIGKILL or retry.
+                } else {
+                    absence = .init()
                 }
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
             }
-            report("Пропуск: удаление виртуального экрана не подтверждено стабильной конфигурацией")
+            report("Пропуск: не хватило однозначных снимков после удаления виртуального экрана")
+            offerManual()
         }
+    }
+
+    static func restart(expected: ProcessIdentity.Instance? = nil) -> (sent: Bool, message: String) {
+        guard let dock = instance(), expected == nil || dock == expected else {
+            return (false, "Пропуск: экземпляр Dock сменился или недоступен")
+        }
+        // instance validates UID, executable and start time. No retry or SIGKILL.
+        if kill(dock.pid, SIGTERM) == 0 { return (true, "Отправлен SIGTERM системному Dock") }
+        return (false, "Ошибка: SIGTERM для Dock не отправлен (код \(errno))")
     }
 }

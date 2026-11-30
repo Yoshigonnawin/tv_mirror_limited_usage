@@ -24,6 +24,7 @@ struct MenuControls {
     let mediaKeyHint: String?
     let loginEnabled: Bool
     let repairDock: Bool
+    let offerDockRestart: Bool
     let quitting: Bool
 }
 
@@ -51,6 +52,7 @@ final class ControlWindow: NSObject, NSWindowDelegate {
     private let report: NSButton
     private let login: NSButton
     private let repairDock: NSButton
+    private let restartDock: NSButton
     private let quit: NSButton
     private var televisions: [MenuControls.TVChoice] = []
 
@@ -73,15 +75,16 @@ final class ControlWindow: NSObject, NSWindowDelegate {
         repairDock = NSButton(checkboxWithTitle: MenuBarApp.repairDockTitle, target: target,
                               action: #selector(MenuBarApp.toggleDockRepair))
         repairDock.toolTip = "После Стоп перезапускает Dock только если он был на виртуальном экране и не вернулся."
+        restartDock = NSButton(title: "Перезапустить Dock", target: target, action: #selector(MenuBarApp.restartDock))
         quit = NSButton(title: "Выйти", target: target, action: #selector(MenuBarApp.quit))
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 445),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 475),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init()
         window.title = "TVMirror — Управление"
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.delegate = self
-        window.contentMinSize = NSSize(width: 520, height: 445)
+        window.contentMinSize = NSSize(width: 520, height: 475)
 
         status.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
         status.lineBreakMode = .byTruncatingTail
@@ -104,7 +107,7 @@ final class ControlWindow: NSObject, NSWindowDelegate {
             row([NSTextField(labelWithString: "Режим:"), mode]),
             row([NSTextField(labelWithString: "Телевизор:"), television, discover, enterIP]),
             muteMac, audioStatus, restore, tvVolume, mediaKeys, mediaKeyHint,
-            row([log, report, reports]), row([login, repairDock, quit])
+            row([log, report, reports]), row([login, repairDock, quit]), restartDock
         ])
         ready.orientation = .vertical
         ready.alignment = .leading
@@ -179,6 +182,8 @@ final class ControlWindow: NSObject, NSWindowDelegate {
         login.isEnabled = !state.quitting
         repairDock.state = state.repairDock ? .on : .off
         repairDock.isEnabled = !state.quitting
+        restartDock.isHidden = !state.offerDockRestart
+        restartDock.isEnabled = state.canStart
         quit.isEnabled = !state.quitting
     }
 
