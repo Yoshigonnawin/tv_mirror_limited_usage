@@ -72,6 +72,13 @@ final class OutputMute {
         refresh(review: true)
     }
 
+    func settleForExit() async {
+        // Quit's independent deadline bounds this even if HAL never answers.
+        while status == .settling {
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        }
+    }
+
     private func refresh(review: Bool = false) {
         let wanted = enabled && streaming && !restoreRequested
         let hadJournal = hasJournal
@@ -81,8 +88,8 @@ final class OutputMute {
         guard openJournal() else { setStatus(.needsAttention); return }
         reconcile(wanted: wanted, review: review)
         if recoveryFailure { setStatus(.needsAttention) }
-        else if waitingForDevice { setStatus(.waitingForDevice) }
         else if checkingWrite { setStatus(.settling) }
+        else if waitingForDevice { setStatus(.waitingForDevice) }
         else if appliedUID != nil { setStatus(.muted) }
         else if hadJournal && !hasJournal { setStatus(.restored) }
         else if status != .restored { setStatus(.idle) }

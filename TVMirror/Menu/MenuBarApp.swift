@@ -1,4 +1,5 @@
 import AppKit
+import os
 import ServiceManagement
 
 @MainActor
@@ -10,6 +11,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var tvs: [TV] = []
     private var discoverTask: Task<Void, Never>?
     private var quitting = false
+    private var shutdown: Shutdown?
     private var statusLine: NSMenuItem?
     private var recentActions: [IssueReport.Action] = []
     private var recentErrors: [String] = []
@@ -36,15 +38,23 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stream.onTVObserved = { [weak self] tv in self?.rememberName(tv) }
         stream.outputMute.onResult = { [weak self] result in self?.record("Глушить звук Mac", result) }
         stream.outputMute.onChange = { [weak self] in self?.updateStatus() }
-        stream.outputMute.prepare(enabled: muteMac)
-        let shutdown = Shutdown { [weak self] code in
+        let noticeURL = Self.cleanupNotice
+        let shutdown = Shutdown(onForcedExit: { code in
+            let reason = code == 124 ? "Превышено время завершения." : "Получен повторный сигнал остановки."
+            Self.noteIncompleteCleanup(reason, at: noticeURL)
+        }) { [weak self] code in
             Task {
                 await self?.finish()
                 exit(code)
             }
         }
+        self.shutdown = shutdown
         shutdown.watchSignals()
+        stream.outputMute.prepare(enabled: muteMac)
         updateStatus()
+        if let previous = Self.takeCleanupNotice() {
+            notice("Предыдущее завершение TVMirror не было полным", previous)
+        }
     }
 
     private func updateStatus() {
@@ -345,24 +355,48 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !quitting else { return .terminateLater }
-        record("Выйти", "Запрошено завершение")
+        guard let shutdown else { return .terminateNow }
         quitting = true
-        Task {
-            await finish()
-            sender.reply(toApplicationShouldTerminate: true)
-        }
+        // The same independent watchdog handles Quit and signals, even if main is blocked.
+        shutdown.request(0)
         return .terminateLater
     }
 
     private func finish() async {
         quitting = true
+        record("Выйти", "Запрошено завершение")
         discoverTask?.cancel()
         await stream.stopAndWait()
+        await stream.outputMute.settleForExit()
         if stream.outputMute.cleanupComplete {
             record("Выйти", "Очистка завершена")
         } else {
-            record("Выйти", "Звук не восстановлен; проверьте звук Mac после повторного запуска")
+            let reason = "Звук не восстановлен; проверьте звук Mac после повторного запуска."
+            record("Выйти", reason)
+            Self.noteIncompleteCleanup(reason, at: Self.cleanupNotice)
         }
+    }
+
+    private static var cleanupNotice: URL {
+        LockFiles.home.appendingPathComponent("Library/Application Support/TVMirror")
+            .appendingPathComponent("menu-cleanup-notice.txt")
+    }
+
+    private nonisolated static func noteIncompleteCleanup(_ reason: String, at url: URL) {
+        let message = "\(reason) Очистка не завершена. Проверьте звук Mac, при необходимости подключите устройство и нажмите «Вернуть звук Mac»."
+        Logger(subsystem: "local.tvmirror.menu", category: "shutdown").error("\(message, privacy: .public)")
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(message.utf8).write(to: url, options: .atomic)
+        } catch {
+            Logger(subsystem: "local.tvmirror.menu", category: "shutdown").error("Could not persist cleanup notice")
+        }
+    }
+
+    private static func takeCleanupNotice() -> String? {
+        guard let message = try? String(contentsOf: cleanupNotice, encoding: .utf8) else { return nil }
+        try? FileManager.default.removeItem(at: cleanupNotice)
+        return message
     }
 
     private func notice(_ title: String, _ text: String) {

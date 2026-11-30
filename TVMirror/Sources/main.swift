@@ -238,11 +238,13 @@ enum Headless {
 final class Shutdown {
     private let queue = DispatchQueue(label: "tvmirror.shutdown", qos: .userInitiated)
     private let cleanup: @MainActor (Int32) -> Void
+    private let onForcedExit: (Int32) -> Void
     private var sources: [Int32: DispatchSourceSignal] = [:]
     private var signalSeen = false
     private var started = false
 
-    init(cleanup: @escaping @MainActor (Int32) -> Void) {
+    init(onForcedExit: @escaping (Int32) -> Void = { _ in }, cleanup: @escaping @MainActor (Int32) -> Void) {
+        self.onForcedExit = onForcedExit
         self.cleanup = cleanup
     }
 
@@ -252,7 +254,7 @@ final class Shutdown {
                 signal(number, SIG_IGN)
                 let source = DispatchSource.makeSignalSource(signal: number, queue: queue)
                 source.setEventHandler {
-                    if self.signalSeen || (self.sources[number]?.data ?? 0) > 1 { _exit(128 + number) }
+                    if self.signalSeen || (self.sources[number]?.data ?? 0) > 1 { self.forceExit(128 + number) }
                     self.signalSeen = true
                     self.begin(0)
                 }
@@ -269,7 +271,14 @@ final class Shutdown {
     private func begin(_ code: Int32) {
         guard !started else { return }
         started = true
-        queue.asyncAfter(deadline: .now() + 8) { _exit(124) }
+        queue.asyncAfter(deadline: .now() + 8) { self.forceExit(124) }
         DispatchQueue.main.async { self.cleanup(code) }
+    }
+
+    private func forceExit(_ code: Int32) -> Never {
+        // Even the best-effort notice must not hold the locks if storage stalls.
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(250)) { _exit(code) }
+        onForcedExit(code)
+        _exit(code)
     }
 }
