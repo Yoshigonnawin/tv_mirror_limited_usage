@@ -21,6 +21,7 @@ final class OutputMute {
     private var observations: [String: OutputMuteWrite.Observation] = [:]
     private var untouched: Set<String> = []
     private var overrides = Policy.SessionOverrides()
+    private var confirmedHardwareMutes: Set<String> = []
     private var missing: Set<String> = []
     private var latestWarning: String?
     private var restoreRequested = false
@@ -225,6 +226,14 @@ final class OutputMute {
                     }
                 }
             }
+            if confirmedHardwareMutes.contains(uid), let snapshot,
+               let adjusted = Policy.preservingVolumeEdit(lease, current: snapshot) {
+                if sessionActive { overrides.record(uid) }
+                device.note("external volume change; retaining only confirmed hardware mute, preserving new levels")
+                lease = adjusted
+                journal.devices[uid] = adjusted
+                dirty = true
+            }
             let decision = Policy.restoration(lease, current: snapshot)
             switch decision {
             case .retryWhenReadable:
@@ -255,9 +264,12 @@ final class OutputMute {
                 guard let snapshot else { continue }
                 switch apply(changes, direction: .restore, to: device, startingAt: snapshot, original: lease.original) {
                 case .confirmed:
+                    confirmedHardwareMutes.remove(uid)
                     device.note("restored original output settings")
                     onResult?("Звук устройства вывода восстановлен")
-                case .pending: continue
+                case .pending:
+                    confirmedHardwareMutes.remove(uid)
+                    continue
                 case .blocked:
                     warn("Не удалось восстановить звук устройства вывода.")
                     continue
@@ -295,6 +307,9 @@ final class OutputMute {
         case .confirmed:
             acquiringUID = nil
             appliedUID = uid
+            if let lease = journal.devices[uid], Policy.ownsConfirmedHardwareMute(lease) {
+                confirmedHardwareMutes.insert(uid)
+            }
             latestWarning = nil
             device.note("automatic mute confirmed")
             onResult?("Звук на Mac заглушён")
@@ -308,6 +323,7 @@ final class OutputMute {
         journal.devices[uid] = flagged
         dirty = true
         untouched.insert(uid)
+        confirmedHardwareMutes.remove(uid)
         if appliedUID == uid { appliedUID = nil }
         if acquiringUID == uid { acquiringUID = nil }
         warn("Проверьте звук Mac: изменение устройства вывода не подтверждено.")
@@ -318,6 +334,7 @@ final class OutputMute {
         if acquiringUID == uid { acquiringUID = nil }
         observations.removeValue(forKey: uid)
         missing.remove(uid)
+        confirmedHardwareMutes.remove(uid)
         journal.devices.removeValue(forKey: uid)
         dirty = true
     }

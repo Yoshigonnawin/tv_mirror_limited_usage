@@ -109,6 +109,20 @@ enum OutputMutePolicy {
             ? .userAudible : .uncertainSilence
     }
 
+    static func ownsConfirmedHardwareMute(_ lease: Lease) -> Bool {
+        lease.needsReview != true && lease.owned == [Change.mute(true).applying(to: lease.original)]
+            && lease.original.muted == false
+    }
+
+    /// Only for a mute confirmed in this process, while no unmute has been
+    /// observed. Preserve every user level and journal an exact undo of the mute bit.
+    static func preservingVolumeEdit(_ lease: Lease, current: Snapshot) -> Lease? {
+        guard ownsConfirmedHardwareMute(lease), current.muted == true,
+              current.volumes.keys == lease.original.volumes.keys,
+              current.volumes != lease.original.volumes else { return nil }
+        return .init(original: Change.mute(false).applying(to: current), owned: [current])
+    }
+
     static func silence(_ original: Snapshot, canMute: Bool, writableVolumes: Set<UInt32>) -> [Change]? {
         if original.muted == true { return [] }
         if canMute, original.muted == false { return [.mute(true)] }

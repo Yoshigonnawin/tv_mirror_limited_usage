@@ -134,3 +134,21 @@ for userLevel in [original.volumes[0]!, 0.88] {
     precondition(overrides.allowsMute(device))
 }
 print("Fake HAL: app mute → user unmute/volume change → reconnect → Stop preserves audible Mac and never re-mutes")
+
+driver.current = .init(muted: true, volumes: [0: 0.88])
+let ownedMute = Policy.Lease(original: original, owned: [muted])
+let userEdited = driver.current
+let rebased = Policy.preservingVolumeEdit(ownedMute, current: userEdited)!
+precondition(rebased.original.volumes == userEdited.volumes)
+precondition(Policy.preservingVolumeEdit(.init(original: original, owned: [original, muted]), current: userEdited) == nil)
+precondition(Policy.preservingVolumeEdit(ownedMute, current: .init(muted: false, volumes: [0: 0.88])) == nil)
+precondition(Policy.restoration(rebased, current: userEdited) == .restore([.mute(false)]))
+stored = rebased
+guard case .pending = OutputMuteWrite.issue(.mute(false), direction: .restore, from: userEdited,
+    original: rebased.original, previous: rebased, save: { stored = $0; return true },
+    allowed: { true }, read: driver.read, write: driver.write)
+else { fatalError("Stop should only undo the proven mute bit") }
+driver.settle()
+precondition(driver.current.muted == false && driver.current.volumes[0] == 0.88)
+precondition(stored?.original == driver.current)
+print("Fake HAL: user changes volume while hardware mute remains → Stop restores only mute, preserving 88%")
