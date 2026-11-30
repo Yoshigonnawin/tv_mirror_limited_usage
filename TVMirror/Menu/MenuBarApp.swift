@@ -455,9 +455,10 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func setTVVolume(_ sender: NSSlider) {
-        guard !quitting, stream.phase == .playing, stream.tvAudio.state?.volume != nil else { return }
-        record("Громкость ТВ", "Запрошено \(sender.integerValue)%")
-        stream.tvAudio.setVolume(sender.integerValue)
+        guard !quitting, stream.phase == .playing, let state = stream.tvAudio.state, state.volume != nil else { return }
+        let value = state.range.quantized(sender.integerValue)
+        record("Громкость ТВ", "Запрошено \(state.range.label(value))")
+        stream.tvAudio.setVolume(value)
     }
 
     @objc func toggleTVMute() {

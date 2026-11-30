@@ -5,14 +5,15 @@ import Foundation
 @MainActor
 final class TVAudio {
     struct State: Equatable {
-        let available: Bool
+        var probing: Bool
+        var range: RenderingControl.VolumeRange = .standard
         var volume: Int?
         var muted: Bool?
         var volumeRevision = 0
 
         var title: String {
-            if let volume { return "Громкость ТВ: \(volume)%" + (muted == true ? " (без звука)" : "") }
-            return available ? "Громкость ТВ: нет ответа…" : "Громкость ТВ: недоступна"
+            if let volume { return "Громкость ТВ: \(range.label(volume))" + (muted == true ? " (без звука)" : "") }
+            return probing ? "Громкость ТВ: проверяю…" : "Громкость ТВ: недоступна"
         }
     }
 
@@ -36,15 +37,15 @@ final class TVAudio {
         desiredMute = nil
         keySteps = TVVolumeSteps()
         sendingMute = nil
-        state = tv.map { .init(available: $0.renderingControl != nil) }
+        state = tv.map { .init(probing: $0.renderingControl != nil) }
         guard let tv, tv.renderingControl != nil else { return }
         worker = Task { [weak self, keySteps] in await self?.work(tv, steps: keySteps) }
     }
 
     func setVolume(_ value: Int) {
-        guard state?.volume != nil else { return }
+        guard let state, state.volume != nil else { return }
         keySteps.discard() // A new explicit slider value supersedes older key steps.
-        desiredVolume = min(100, max(0, value))
+        desiredVolume = state.range.quantized(value)
     }
 
     func step(_ direction: TVVolumeSteps.Direction) {
@@ -58,6 +59,7 @@ final class TVAudio {
     }
 
     private func work(_ tv: TV, steps: TVVolumeSteps) async {
+        let range = await DLNA.volumeRange(tv)
         var nextPoll = 0.0
         var reachable: Bool?
         while !Task.isCancelled {
@@ -68,8 +70,8 @@ final class TVAudio {
                 nextPoll = 0
                 if current != volume {
                     do {
-                        try await DLNA.setVolume(tv, to: volume)
-                        log("audio: TV volume set to \(volume)%")
+                        try await DLNA.setVolume(tv, to: volume, range: range)
+                        log("audio: TV volume set to \(range.label(volume))")
                     } catch {
                         guard !Task.isCancelled else { return }
                         steps.discard()
@@ -81,11 +83,11 @@ final class TVAudio {
                 volumeCommand = true
                 nextPoll = 0
                 do {
-                    try await steps.send(read: { try await DLNA.getVolume(tv) },
+                    try await steps.send(read: { try await DLNA.getVolume(tv, range: range) },
                                          ready: { desiredVolume == nil },
-                                         advance: { min(100, max(0, $0 + 2 * $1)) },
+                                         advance: { range.advance($0, by: $1) },
                                          write: { volume in
-                        try await DLNA.setVolume(tv, to: volume)
+                        try await DLNA.setVolume(tv, to: volume, range: range)
                         log("audio: TV volume keys set \(volume)")
                     })
                 } catch {
@@ -111,7 +113,7 @@ final class TVAudio {
                 }
             }
             if now() >= nextPoll {
-                async let volume = try? DLNA.getVolume(tv)
+                async let volume = try? DLNA.getVolume(tv, range: range)
                 async let muted = try? DLNA.getMute(tv)
                 let (level, silent) = await (volume, muted)
                 guard !Task.isCancelled else { return }
@@ -122,8 +124,9 @@ final class TVAudio {
                 let revision = (state?.volumeRevision ?? 0) + (volumeCommand ? 1 : 0)
                 sendingMute = nil
                 if level == nil { desiredVolume = nil; steps.discard() }
-                if silent == nil { desiredMute = nil }
-                state = .init(available: true, volume: level, muted: silent, volumeRevision: revision)
+                if level == nil || silent == nil { desiredMute = nil }
+                state = .init(probing: false, range: range, volume: level,
+                              muted: level == nil ? nil : silent, volumeRevision: revision)
                 nextPoll = now() + 3
             }
             do { try await Task.sleep(for: .milliseconds(120)) } catch { return }

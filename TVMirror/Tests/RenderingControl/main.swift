@@ -58,3 +58,41 @@ for action in ["SetVolume", "SetMute"] {
     precondition(!RenderingControl.acknowledged(action, response: envelope("<s:Fault/>"), service: rcs))
 }
 print("RenderingControl: Samsung-style description, same-host endpoint, volume/mute responses and SOAP faults OK")
+
+let dmr = """
+<root><device><serviceList>
+<service><serviceType>\(avt)</serviceType><controlURL>/av</controlURL></service>
+<service><serviceType>\(rcs)</serviceType><controlURL>/renderer</controlURL><SCPDURL>xml/RenderingControl.xml</SCPDURL></service>
+</serviceList></device></root>
+"""
+func parseDMR(_ xml: String) -> DLNAServiceEndpoint? {
+    DLNADeviceDescription(data: Data(xml.utf8), at: location, host: host)?.rendering
+}
+precondition(parseDMR(dmr)?.scpdURL == "http://\(host):9197/xml/RenderingControl.xml")
+precondition(parseDMR(dmr.replacingOccurrences(of: "xml/RenderingControl.xml", with: "http://192.168.1.51/scpd"))?.scpdURL == nil)
+func scpd(_ range: String) -> Data {
+    Data("""
+        <scpd xmlns="urn:schemas-upnp-org:service-1-0">
+          <actionList><action><name>SetVolume</name><argumentList><argument>
+            <name>DesiredVolume</name><relatedStateVariable>OutputVolume</relatedStateVariable>
+          </argument></argumentList></action></actionList>
+          <serviceStateTable>
+            <stateVariable><name>VolumeDB</name><allowedValueRange><minimum>-100</minimum></allowedValueRange></stateVariable>
+            <stateVariable><name>OutputVolume</name><allowedValueRange>\(range)</allowedValueRange></stateVariable>
+          </serviceStateTable>
+        </scpd>
+        """.utf8)
+}
+let limits = "<minimum>5</minimum><maximum>47</maximum>"
+let range = RenderingControl.declaredVolumeRange(in: scpd(limits + "<step>5</step>"))!
+precondition(range.min == 5 && range.max == 47 && range.step == 5 && range.lastStep == 45)
+precondition(range.quantized(48) == 45 && range.quantized(13) == 15 && range.quantized(0) == 5)
+precondition(range.advance(15, by: -2) == 5 && range.advance(46, by: 1) == 46)
+precondition(range.label(15) == "15 (5–47)")
+precondition(RenderingControl.volume(in: response("GetVolume", "<CurrentVolume>47</CurrentVolume>"), service: rcs, range: range) == 47)
+precondition(RenderingControl.volume(in: response("GetVolume", "<CurrentVolume>48</CurrentVolume>"), service: rcs, range: range) == nil)
+precondition(RenderingControl.declaredVolumeRange(in: scpd(limits))?.step == 1)
+for bad in ["0", "-1", "50", "invalid"] {
+    precondition(RenderingControl.declaredVolumeRange(in: scpd(limits + "<step>\(bad)</step>")) == nil)
+}
+print("RenderingControl SCPD: same-host read-only endpoint; advertised min/max/step drive bounds and snapping")

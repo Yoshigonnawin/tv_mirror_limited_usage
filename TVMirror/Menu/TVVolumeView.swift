@@ -7,6 +7,7 @@ final class TVVolumeView: NSStackView {
     private let mute: NSButton
     private var previousVolume: Int?
     private var previousRevision: Int?
+    private var previousRange: RenderingControl.VolumeRange?
 
     init(target: MenuBarApp) {
         slider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: target, action: #selector(MenuBarApp.setTVVolume(_:)))
@@ -28,11 +29,18 @@ final class TVVolumeView: NSStackView {
     func update(_ state: TVAudio.State?, enabled: Bool) {
         isHidden = state == nil
         label.stringValue = state?.title ?? ""
-        if let level = state?.volume, level != previousVolume || state?.volumeRevision != previousRevision {
+        if let range = state?.range, range != previousRange {
+            slider.minValue = Double(range.min)
+            slider.maxValue = Double(range.lastStep)
+            slider.altIncrementValue = Double(range.step)
+        }
+        if let level = state?.volume, level != previousVolume || state?.volumeRevision != previousRevision
+            || state?.range != previousRange {
             slider.integerValue = level
         }
         previousVolume = state?.volume
         previousRevision = state?.volumeRevision
+        previousRange = state?.range
         slider.isHidden = state?.volume == nil
         slider.isEnabled = enabled
         mute.isHidden = state?.volume == nil || state?.muted == nil

@@ -211,9 +211,21 @@ enum DLNA {
         return (xml, endpoint.type)
     }
 
-    static func getVolume(_ tv: TV) async throws -> Int {
+    static func volumeRange(_ tv: TV) async -> RenderingControl.VolumeRange {
+        guard let description = tv.renderingControl?.scpdURL, isPrivateIPv4(tv.ip),
+              let base = URL(string: "http://\(tv.ip)"),
+              let url = DLNAServiceEndpoint.resolve(description, relativeTo: base, host: tv.ip),
+              let (data, response) = try? await renderingSession.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let range = RenderingControl.declaredVolumeRange(in: data) else { return .standard }
+        return range
+    }
+
+    static func getVolume(_ tv: TV, range: RenderingControl.VolumeRange) async throws -> Int {
         let (xml, type) = try await rendering(tv, "GetVolume")
-        guard let volume = RenderingControl.volume(in: xml, service: type) else { throw SoapError(text: "Invalid GetVolume response") }
+        guard let volume = RenderingControl.volume(in: xml, service: type, range: range) else {
+            throw SoapError(text: "Invalid GetVolume response")
+        }
         return volume
     }
 
@@ -223,8 +235,8 @@ enum DLNA {
         return muted
     }
 
-    static func setVolume(_ tv: TV, to value: Int) async throws {
-        let (xml, type) = try await rendering(tv, "SetVolume", ("DesiredVolume", String(min(100, max(0, value)))))
+    static func setVolume(_ tv: TV, to value: Int, range: RenderingControl.VolumeRange) async throws {
+        let (xml, type) = try await rendering(tv, "SetVolume", ("DesiredVolume", String(range.quantized(value))))
         guard RenderingControl.acknowledged("SetVolume", response: xml, service: type) else { throw SoapError(text: "Invalid SetVolume response") }
     }
 
