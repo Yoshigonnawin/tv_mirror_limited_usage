@@ -14,11 +14,14 @@ final class OutputMute {
     private var dirty = false
     private var task: Task<Void, Never>?
     private var enabled = true
+    private var sessionActive = false
     private var streaming = false
     private var appliedUID: String?
     private var acquiringUID: String?
     private var observations: [String: OutputMuteWrite.Observation] = [:]
     private var untouched: Set<String> = []
+    private var overrides = Policy.SessionOverrides()
+    private var missing: Set<String> = []
     private var latestWarning: String?
     private var restoreRequested = false
     private var waitingForDevice = false
@@ -47,6 +50,19 @@ final class OutputMute {
         !journal.devices.isEmpty || dirty || (ticket == nil && FileManager.default.fileExists(atPath: journalURL.path))
     }
     var cleanupComplete: Bool { !hasJournal && status != .needsAttention }
+    var isAutoMuted: Bool { status == .muted && appliedUID != nil }
+
+    func beginSession() {
+        sessionActive = true
+        overrides.reset()
+        untouched.removeAll()
+        restoreRequested = false
+    }
+
+    func endSession() {
+        sessionActive = false
+        setStreaming(false)
+    }
 
     func prepare(enabled: Bool) {
         self.enabled = enabled
@@ -56,14 +72,14 @@ final class OutputMute {
     func setEnabled(_ value: Bool) {
         guard enabled != value else { return }
         enabled = value
-        if value { untouched.removeAll(); restoreRequested = false }
+        if value { untouched.removeAll() }
         refresh()
     }
 
     func setStreaming(_ value: Bool) {
         guard streaming != value else { return }
         streaming = value
-        if value { untouched.removeAll(); restoreRequested = false }
+        if value { untouched.removeAll() }
         refresh()
     }
 
@@ -154,15 +170,19 @@ final class OutputMute {
             guard let device = HAL.resolve(uid) else {
                 observations.removeValue(forKey: uid)
                 waitingForDevice = true
+                if missing.insert(uid).inserted { log("audio: output unavailable; retaining journal") }
                 continue // Device may be unplugged; keep the journal.
             }
+            if missing.remove(uid) != nil { device.note("output available; checking journal") }
             let snapshot = device.snapshot(elements: Set(lease.original.volumes.keys))
             if lease.needsReview == true {
                 switch review ? Policy.review(lease, current: snapshot) : .keep {
                 case .useSnapshot(let reviewed):
                     // Retain the pending pair on disk until the write-ahead transaction succeeds.
+                    device.note("explicit review accepted exact snapshot")
                     lease = .init(original: lease.original, owned: [reviewed])
                 case .forget:
+                    device.note("explicit review found user audio audible; left unchanged")
                     forget(uid)
                     continue
                 case .keep:
@@ -176,10 +196,19 @@ final class OutputMute {
                     checkingWrite = true
                     continue
                 case .needsReview:
+                    if sessionActive, let snapshot, !lease.owned.contains(snapshot) {
+                        overrides.record(uid)
+                        device.note("external mute/volume change during write; no automatic re-mute")
+                    }
+                    device.note("write not confirmed; retaining journal for review")
                     flagForReview(uid, lease: lease)
                     continue
                 case .confirmed:
                     guard let snapshot else { continue }
+                    device.note("confirmed delayed \(lease.pendingDirection?.rawValue ?? "audio") write")
+                    if lease.pendingDirection == .restore, snapshot == lease.original {
+                        onResult?("Звук устройства вывода восстановлен")
+                    }
                     lease = .init(original: lease.original, owned: [snapshot])
                     journal.devices[uid] = lease
                     observations.removeValue(forKey: uid)
@@ -204,15 +233,30 @@ final class OutputMute {
             case .leaveAlone:
                 if wanted { untouched.insert(uid) }
                 if appliedUID == uid { appliedUID = nil }
-                if let snapshot, snapshot != lease.original, isSilent(snapshot) {
-                    flagForReview(uid, lease: lease)
-                    continue
+                if let snapshot {
+                    let changed = !lease.owned.contains(snapshot)
+                    if changed {
+                        if sessionActive { overrides.record(uid) }
+                        device.note("external mute/volume change; leaving user settings and not re-muting this session")
+                    }
+                    switch Policy.departure(lease, current: snapshot) {
+                    case .uncertainSilence:
+                        device.note("output still silent without exact ownership; retaining journal for review")
+                        flagForReview(uid, lease: lease)
+                        continue
+                    case .userAudible:
+                        device.note("output already audible; no restore write")
+                    case .original:
+                        device.note("output already at original settings; no restore write")
+                    }
                 }
             case .restore(let changes):
                 if appliedUID == uid { continue }
                 guard let snapshot else { continue }
                 switch apply(changes, direction: .restore, to: device, startingAt: snapshot, original: lease.original) {
-                case .confirmed: onResult?("Звук устройства вывода восстановлен")
+                case .confirmed:
+                    device.note("restored original output settings")
+                    onResult?("Звук устройства вывода восстановлен")
                 case .pending: continue
                 case .blocked:
                     warn("Не удалось восстановить звук устройства вывода.")
@@ -221,7 +265,8 @@ final class OutputMute {
             }
             forget(uid)
         }
-        guard persist(), let output, !untouched.contains(output.uid), journal.devices[output.uid] == nil else { return }
+        guard persist(), let output, !untouched.contains(output.uid), overrides.allowsMute(output.uid),
+              journal.devices[output.uid] == nil else { return }
         let canMute = output.canMute
         guard let elements = output.volumeElements(forMute: canMute),
               let original = output.snapshot(elements: elements),
@@ -231,7 +276,8 @@ final class OutputMute {
             return
         }
         guard !changes.isEmpty else {
-            untouched.insert(output.uid) // Never claim somebody else's mute or zero level.
+            overrides.record(output.uid) // Never claim somebody else's silence, even after a reconnect.
+            output.note("output already silent; no write or ownership")
             return
         }
         acquireMute(output.uid, device: output, changes: changes, current: original, original: original)
@@ -250,13 +296,10 @@ final class OutputMute {
             acquiringUID = nil
             appliedUID = uid
             latestWarning = nil
+            device.note("automatic mute confirmed")
             onResult?("Звук на Mac заглушён")
         }
         _ = persist()
-    }
-
-    private func isSilent(_ snapshot: Policy.Snapshot) -> Bool {
-        snapshot.muted == true || snapshot.volumes.values.allSatisfy { $0 == 0 }
     }
 
     private func flagForReview(_ uid: String, lease: Policy.Lease) {
@@ -274,6 +317,7 @@ final class OutputMute {
         if appliedUID == uid { appliedUID = nil }
         if acquiringUID == uid { acquiringUID = nil }
         observations.removeValue(forKey: uid)
+        missing.remove(uid)
         journal.devices.removeValue(forKey: uid)
         dirty = true
     }
@@ -293,8 +337,16 @@ final class OutputMute {
                 }, allowed: { direction == .restore || HAL.defaultOutput()?.uid == device.uid },
                 read: { device.snapshot(elements: elements) }, write: device.write)
             switch result {
-            case .blocked: return .blocked
+            case .blocked:
+                device.note("\(direction.rawValue) write blocked (journal, output or snapshot changed)")
+                if sessionActive, direction == .mute,
+                   let observed = device.snapshot(elements: elements), observed != current {
+                    overrides.record(device.uid)
+                    device.note("external change before mute write; no automatic re-mute")
+                }
+                return .blocked
             case .pending:
+                device.note("\(direction.rawValue) write awaiting HAL confirmation")
                 observations[device.uid] = .init()
                 checkingWrite = true
                 return .pending
@@ -332,6 +384,7 @@ final class OutputMute {
         recoveryFailure = true
         guard latestWarning != message else { return }
         latestWarning = message
+        log("audio: \(message)")
         onResult?("Ошибка: \(message)")
     }
 }
@@ -342,6 +395,11 @@ private enum HAL {
     struct Device {
         let id: AudioObjectID
         let uid: String
+
+        func note(_ message: String) {
+            // HAL ID identifies the device in this run without printing a private Bluetooth UID/name.
+            log("audio: output #\(id): \(message)")
+        }
 
         var canMute: Bool {
             isWritable(HAL.output(kAudioDevicePropertyMute))

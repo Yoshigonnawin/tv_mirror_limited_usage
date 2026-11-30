@@ -105,3 +105,32 @@ driver.settle()
 observer = .init()
 precondition(observer.inspect(stored!, current: driver.read(), now: 24) == .confirmed && driver.current == original)
 print("Fake HAL: failed restore → Retry writes again and restores original; external volume → no write")
+
+// The same departure and session override guard used by OutputMute: the
+// external unmute may return to the exact pre-mute snapshot, or change volume too.
+for userLevel in [original.volumes[0]!, 0.88] {
+    var overrides = Policy.SessionOverrides()
+    let device = "fake-speakers"
+    driver.current = original
+    stored = nil
+    precondition(overrides.allowsMute(device))
+    guard case .pending = issue(.mute(true), direction: .mute, from: original) else { fatalError("initial mute") }
+    driver.settle()
+    stored = .init(original: original, owned: [muted])
+    driver.current = .init(muted: false, volumes: [0: userLevel])
+    let lease = stored!
+    precondition(Policy.restoration(lease, current: driver.read()) == .leaveAlone)
+    precondition(Policy.departure(lease, current: driver.current) == (userLevel == original.volumes[0] ? .original : .userAudible))
+    precondition(!lease.owned.contains(driver.current))
+    overrides.record(device)
+    stored = nil
+    let writes = driver.writes.count
+    // Renderer drops and confirms playback again; another output is still eligible.
+    for _ in 0..<2 { precondition(!overrides.allowsMute(device) && overrides.allowsMute("other output")) }
+    // Stop has no owned write to undo. Mac keeps the user's unmuted state and level.
+    precondition(stored == nil && driver.writes.count == writes)
+    precondition(driver.current.muted == false && driver.current.volumes[0] == userLevel)
+    overrides.reset() // A new user-started session can acquire again.
+    precondition(overrides.allowsMute(device))
+}
+print("Fake HAL: app mute → user unmute/volume change → reconnect → Stop preserves audible Mac and never re-mutes")

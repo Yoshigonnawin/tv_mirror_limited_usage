@@ -91,6 +91,7 @@ final class MenuStream {
         }
         let s = Session(preset: preset, extend: extend, ip: ip)
         session = s
+        outputMute.beginSession()
         show(.connecting)
         s.engine.onStopped = { [weak self, weak s] reason in
             guard let self, let s, self.session === s else { return }
@@ -265,6 +266,7 @@ final class MenuStream {
     private func end(error: String? = nil, action: String = "Стоп") {
         guard cleanup == nil, let s = session else { return }
         show(.stopping)
+        outputMute.endSession()
         let rendererStopped = s.reconnect.state == .manual(.otherSource)
         s.reconnect.stop()
         s.startup?.cancel()

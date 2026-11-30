@@ -92,6 +92,23 @@ enum OutputMutePolicy {
         case restore([Change]), leaveAlone, retryWhenReadable
     }
 
+    /// Manual changes are respected for the whole session, not only until the next
+    /// renderer confirmation, default-output change or mute toggle.
+    struct SessionOverrides {
+        private var devices: Set<String> = []
+        mutating func reset() { devices.removeAll() }
+        mutating func record(_ device: String) { devices.insert(device) }
+        func allowsMute(_ device: String) -> Bool { !devices.contains(device) }
+    }
+
+    enum Departure: Equatable { case original, userAudible, uncertainSilence }
+
+    static func departure(_ lease: Lease, current: Snapshot) -> Departure {
+        if current == lease.original { return .original }
+        return current.muted != true && current.volumes.values.contains(where: { $0 > 0 })
+            ? .userAudible : .uncertainSilence
+    }
+
     static func silence(_ original: Snapshot, canMute: Bool, writableVolumes: Set<UInt32>) -> [Change]? {
         if original.muted == true { return [] }
         if canMute, original.muted == false { return [.mute(true)] }
