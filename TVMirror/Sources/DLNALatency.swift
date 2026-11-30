@@ -18,6 +18,9 @@ final class DLNALatency {
     /// Smoothed latency, s; nil — not measured yet.
     private(set) var latency: Double?
     var onUpdate: ((Double) -> Void)?
+    /// Menu opts in to URI checks; headless and the legacy GUI keep their existing poll traffic.
+    var onTransport: ((String?, String?, Double) -> Void)?
+    var onPosition: ((Double, Double) -> Void)?
     private var task: Task<Void, Never>?
     private var stopping: Task<Void, Never>?
     private var telemetry = LatencyTelemetry()
@@ -111,6 +114,11 @@ final class DLNALatency {
                 let received = now()
                 telemetry.recordState(state, at: received)
                 applyRate(at: received)
+                if let onTransport {
+                    let uri = state == "PLAYING" ? await DLNA.currentURI(tv) : nil
+                    guard !Task.isCancelled else { return }
+                    onTransport(state, uri, now())
+                }
             }
             let t1 = now()
             let position = await DLNA.relTime(tv)
@@ -123,6 +131,7 @@ final class DLNALatency {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 continue
             }
+            onPosition?(rel, t2)
             // Raise the target on a stopped position before applying the stale-data fallback.
             if rel != lastRel { lastChange = t2 }
             if t2 - lastChange > 2, engine.playbackRate < 1 {

@@ -13,31 +13,43 @@ struct ReconnectPolicy {
 
     static let grace = 3.5 // Samsung can briefly close and reopen the initial GET (~1.3 s).
     private static let backoff = [2.0, 4.0]
+    private static let window = 300.0
+    private static let maxInWindow = 5
+    private static let transportTimeout = 8.0
     private(set) var state: State = .stopped
     private(set) var attempts = 0
     private var generation = 0
     private var explicit = false
-    private var connectedSince: Double?
+    private var recentAttempts: [Double] = []
+    private var graceUntil = 0.0
+    private var lastPlayingAt = 0.0
+    private var otherSince: Double?
+    private var manualPlayIssued = false
+    private var playbackConfirmed = false
+    private var progress: (firstTime: Double, first: Double, lastTime: Double, last: Double, advancedAt: Double)?
+
+    var shouldMuteMac: Bool { state == .connected && playbackConfirmed }
 
     mutating func begin(now: Double, hasClient: Bool) {
         generation += 1
         attempts = 0
         explicit = false
-        connectedSince = hasClient ? now : nil
+        recentAttempts.removeAll()
+        resetObservation(now: now)
         state = hasClient ? .connected : .scheduled(now + Self.grace)
     }
 
     mutating func clientChanged(now: Double, hasClient: Bool) {
-        if state == .stopped { return }
+        if state == .stopped || explicit { return }
+        if case .manual = state { return }
         if hasClient, state != .connected {
             generation += 1
             explicit = false
-            connectedSince = now
             state = .connected
         } else if !hasClient, state == .connected {
             generation += 1
-            if let since = connectedSince, now - since >= Self.grace { attempts = 0 }
-            connectedSince = nil
+            playbackConfirmed = false
+            progress = nil
             // A renderer that opens and immediately closes after each Play must not
             // receive an unlimited series of fresh retry budgets.
             if attempts > Self.backoff.count {
@@ -49,9 +61,68 @@ struct ReconnectPolicy {
         }
     }
 
+    private mutating func resetObservation(now: Double) {
+        graceUntil = now + Self.grace
+        lastPlayingAt = now
+        otherSince = nil
+        progress = nil
+        playbackConfirmed = false
+        manualPlayIssued = false
+    }
+
+    mutating func renderer(_ remote: Remote, now: Double, hasClient: Bool) {
+        if state == .stopped { return }
+        if case .manual = state { return } // The remote or user must not be overridden by a new GET.
+        if explicit && !manualPlayIssued { return }
+        switch remote {
+        case .playingOurURI:
+            otherSince = nil
+            lastPlayingAt = now
+            if hasClient {
+                if explicit {
+                    generation += 1
+                    explicit = false
+                    state = .connected
+                }
+                playbackConfirmed = state == .connected
+            }
+        case .stoppedOrOtherSource:
+            progress = nil
+            guard now >= graceUntil else { return }
+            if let since = otherSince, now - since >= 1 {
+                enterManual(.otherSource)
+            } else if otherSince == nil { otherSince = now }
+        case .unavailable:
+            otherSince = nil
+            progress = nil
+        }
+        // A TCP connection can outlive a silent/offline TV or a stalled startup.
+        if state == .connected, now - lastPlayingAt >= Self.transportTimeout {
+            enterManual(.attemptsExhausted)
+        }
+    }
+
+    mutating func position(_ rel: Double, now: Double) {
+        guard shouldMuteMac else { return }
+        if let p = progress, now - p.lastTime < 4, now - p.advancedAt < 4, rel >= p.last {
+            progress = (p.firstTime, p.first, now, rel, rel > p.last ? now : p.advancedAt)
+            if now - p.firstTime >= 12, rel - p.first >= 8 { attempts = 0 }
+        } else {
+            progress = (now, rel, now, rel, now)
+        }
+    }
+
+    private mutating func enterManual(_ reason: Reason) {
+        generation += 1
+        explicit = false
+        playbackConfirmed = false
+        progress = nil
+        state = .manual(reason)
+    }
+
     mutating func stop() {
         generation += 1
-        connectedSince = nil
+        playbackConfirmed = false
         state = .stopped
     }
 
@@ -59,13 +130,28 @@ struct ReconnectPolicy {
         guard case .manual = state else { return }
         generation += 1
         explicit = true
+        manualPlayIssued = false
         state = .scheduled(now)
+    }
+
+    mutating func manualPlayAccepted(_ ticket: Ticket, now: Double) {
+        guard isCurrent(ticket), ticket.explicitlyRequested else { return }
+        resetObservation(now: now)
+        manualPlayIssued = true
     }
 
     mutating func next(now: Double) -> Ticket? {
         guard case .scheduled(let deadline) = state, now >= deadline else { return nil }
+        if !explicit {
+            recentAttempts.removeAll { now - $0 >= Self.window }
+            guard recentAttempts.count < Self.maxInWindow else {
+                enterManual(.attemptsExhausted)
+                return nil
+            }
+            recentAttempts.append(now)
+            attempts += 1
+        }
         state = .checking
-        if !explicit { attempts += 1 }
         return Ticket(generation: generation, explicitlyRequested: explicit)
     }
 
@@ -78,7 +164,7 @@ struct ReconnectPolicy {
         switch remote {
         case .playingOurURI: return .playCurrentURI
         case .stoppedOrOtherSource:
-            state = .manual(.otherSource)
+            enterManual(.otherSource)
             return .offerManual
         case .unavailable:
             return finish(ticket, now: now, accepted: false)
@@ -90,14 +176,14 @@ struct ReconnectPolicy {
         guard isCurrent(ticket) else { return .wait }
         if ticket.explicitlyRequested {
             // A deliberate reconnect authorizes one full Play, not a new auto-retry cycle.
-            state = accepted ? .manual(.noClient) : .manual(.attemptsExhausted)
+            enterManual(accepted ? .noClient : .attemptsExhausted)
             return .offerManual
         }
         if attempts <= Self.backoff.count {
             state = .scheduled(now + Self.backoff[attempts - 1])
             return .wait
         }
-        state = .manual(accepted ? .noClient : .attemptsExhausted)
+        enterManual(accepted ? .noClient : .attemptsExhausted)
         return .offerManual
     }
 }

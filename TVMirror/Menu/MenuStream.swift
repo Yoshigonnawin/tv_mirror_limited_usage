@@ -76,11 +76,7 @@ final class MenuStream {
     private func show(_ phase: Phase, _ detail: String = "") {
         self.phase = phase
         self.detail = detail
-        switch phase {
-        case .playing: outputMute.setStreaming(true)
-        case .waiting where canReconnect, .stopping, .idle, .error: outputMute.setStreaming(false)
-        default: break // Keep mute during transient recovery; don't mute while initially connecting.
-        }
+        outputMute.setStreaming(phase == .playing && session?.reconnect.shouldMuteMac == true)
         onChange?()
     }
 
@@ -106,7 +102,7 @@ final class MenuStream {
                 self.clientChanged(s)
             }
         }
-        s.startup = Task { [self] in
+        s.startup = Task { [self, s] in
             defer { s.startup = nil }
             do {
                 guard let address = localIP(toward: ip) else {
@@ -147,10 +143,18 @@ final class MenuStream {
                 let monitor = DLNALatency(tv: tv, engine: s.engine, server: s.server, catchUp: preset.catchUp,
                                           target: preset.target, catchRate: ViewingPreset.catchRate)
                 monitor.onUpdate = { [weak self] _ in self?.onChange?() }
+                monitor.onTransport = { [weak self, weak s] state, current, time in
+                    guard let self, let s, self.session === s, self.phase != .stopping else { return }
+                    let hasClient = s.server.tsCount(from: s.ip) > 0
+                    s.reconnect.clientChanged(now: time, hasClient: hasClient)
+                    s.reconnect.renderer(Self.renderer(state, currentURI: current, ourURI: uri), now: time, hasClient: hasClient)
+                    self.updatePlayback(s)
+                }
+                monitor.onPosition = { [weak s] rel, time in s?.reconnect.position(rel, now: time) }
                 s.monitor = monitor
+                s.reconnect.begin(now: now(), hasClient: s.server.tsCount(from: s.ip) > 0)
                 monitor.start()
                 onResult?(preset.title, "ТВ принял команду Play")
-                s.reconnect.begin(now: now(), hasClient: s.server.tsCount(from: s.ip) > 0)
                 clientChanged(s)
                 s.recovery = Task { [weak self] in await self?.recover(s, tv: tv, uri: uri) }
             } catch {
@@ -164,12 +168,28 @@ final class MenuStream {
         guard s.monitor != nil, phase != .stopping else { return }
         let hasClient = s.server.tsCount(from: s.ip) > 0
         s.reconnect.clientChanged(now: now(), hasClient: hasClient)
-        if hasClient {
+        updatePlayback(s)
+    }
+
+    private static func renderer(_ state: String?, currentURI: String?, ourURI: String) -> ReconnectPolicy.Remote {
+        switch state {
+        case "STOPPED", "PAUSED_PLAYBACK", "NO_MEDIA_PRESENT": return .stoppedOrOtherSource
+        case "PLAYING":
+            guard let currentURI else { return .unavailable }
+            return currentURI == ourURI ? .playingOurURI : .stoppedOrOtherSource
+        default: return .unavailable
+        }
+    }
+
+    private func updatePlayback(_ s: Session) {
+        if s.reconnect.shouldMuteMac {
             if phase != .playing {
                 show(.playing)
-                onResult?(s.preset.title, "Телевизор читает поток")
+                onResult?(s.preset.title, "Воспроизведение на ТВ подтверждено")
             }
-        } else if phase == .playing {
+        } else if s.reconnect.state == .connected {
+            if phase != .connecting { show(.connecting) }
+        } else {
             showRecovery(s)
         }
     }
@@ -183,6 +203,7 @@ final class MenuStream {
     private func recover(_ s: Session, tv: TV, uri: String) async {
         while !Task.isCancelled {
             guard self.session === s, phase != .stopping else { return }
+            let previous = s.reconnect.state
             if let ticket = s.reconnect.next(now: now()) {
                 let action = ticket.explicitlyRequested ? "Переподключить" : "Автопереподключение"
                 show(.waiting, "Проверяю подключение ТВ…")
@@ -191,16 +212,8 @@ final class MenuStream {
                     effect = .playCurrentURI
                 } else {
                     let state = await DLNA.transportState(tv)
-                    let remote: ReconnectPolicy.Remote
-                    switch state {
-                    case "STOPPED", "PAUSED_PLAYBACK", "NO_MEDIA_PRESENT":
-                        remote = .stoppedOrOtherSource
-                    case "PLAYING":
-                        if let current = await DLNA.currentURI(tv) {
-                            remote = current == uri ? .playingOurURI : .stoppedOrOtherSource
-                        } else { remote = .unavailable }
-                    default: remote = .unavailable
-                    }
+                    let current = state == "PLAYING" ? await DLNA.currentURI(tv) : nil
+                    let remote = Self.renderer(state, currentURI: current, ourURI: uri)
                     guard !Task.isCancelled else { return }
                     clientChanged(s)
                     guard s.reconnect.isCurrent(ticket) else { continue }
@@ -233,6 +246,7 @@ final class MenuStream {
                     guard s.reconnect.isCurrent(ticket) else { continue }
                     onResult?(action, accepted ? "Play подтверждён; ожидаю подключение" : "ТВ больше не подтверждает этот поток")
                     if ticket.explicitlyRequested && accepted {
+                        s.reconnect.manualPlayAccepted(ticket, now: now())
                         do { try await Task.sleep(for: .seconds(ReconnectPolicy.grace)) } catch { return }
                         clientChanged(s)
                     }
@@ -241,7 +255,7 @@ final class MenuStream {
                     onResult?(action, effect == .offerManual ? "Нужно ручное переподключение" : "ТВ пока не подтвердил поток")
                     showRecovery(s)
                 }
-            }
+            } else if previous != s.reconnect.state { showRecovery(s) }
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
         }
     }
@@ -264,6 +278,7 @@ final class MenuStream {
     private func end(error: String? = nil, action: String = "Стоп") {
         guard cleanup == nil, let s = session else { return }
         show(.stopping)
+        let rendererStopped = s.reconnect.state == .manual(.otherSource)
         s.reconnect.stop()
         s.startup?.cancel()
         s.recovery?.cancel()
@@ -272,8 +287,8 @@ final class MenuStream {
             await s.recovery?.value
             await s.monitor?.stop()
             await s.engine.stopAndWait()
-            // Never stop something the user selected on the TV after our stream.
-            if let tv = s.tv, let uri = s.uri, await DLNA.currentURI(tv) == uri {
+            // Check the renderer before sending Stop; the remote can still race this request.
+            if !rendererStopped, let tv = s.tv, let uri = s.uri, await DLNA.currentURI(tv) == uri {
                 await DLNA.stop(tv)
             }
             s.server.onEvent = nil

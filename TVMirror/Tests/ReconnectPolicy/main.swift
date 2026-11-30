@@ -48,6 +48,61 @@ for time in [104.0, 109.0, 115.0] {
 }
 precondition(policy.state == .manual(.attemptsExhausted) && policy.next(now: 140) == nil)
 policy.clientChanged(now: 141, hasClient: true)
-policy.clientChanged(now: 145, hasClient: false)
-precondition(policy.attempts == 0 && policy.next(now: 149) != nil)
-print("Short-lived GETs do not reset the retry budget; stable playback starts a new budget")
+precondition(policy.state == .manual(.attemptsExhausted))
+
+for caseName in ["STOPPED", "PAUSED", "foreign URI"] {
+    var playback = ReconnectPolicy()
+    playback.begin(now: 0, hasClient: true)
+    precondition(!playback.shouldMuteMac, "TCP alone is not playback")
+    playback.renderer(.stoppedOrOtherSource, now: 1, hasClient: true)
+    playback.renderer(.unavailable, now: 2, hasClient: true) // TRANSITIONING during startup
+    precondition(playback.state == .connected)
+    playback.renderer(.playingOurURI, now: 3, hasClient: true)
+    precondition(playback.shouldMuteMac)
+    playback.renderer(.stoppedOrOtherSource, now: 5, hasClient: true)
+    precondition(playback.shouldMuteMac, "debounce a single answer")
+    playback.renderer(.stoppedOrOtherSource, now: 6, hasClient: true)
+    precondition(playback.state == .manual(.otherSource) && !playback.shouldMuteMac)
+    playback.clientChanged(now: 7, hasClient: true)
+    playback.renderer(.playingOurURI, now: 8, hasClient: true)
+    precondition(playback.next(now: 9) == nil && !playback.shouldMuteMac)
+    playback.requestManual(now: 10)
+    let explicit = playback.next(now: 10)!
+    playback.renderer(.playingOurURI, now: 10.1, hasClient: true)
+    precondition(!playback.shouldMuteMac)
+    playback.manualPlayAccepted(explicit, now: 11)
+    playback.renderer(.playingOurURI, now: 12, hasClient: true)
+    precondition(playback.shouldMuteMac)
+    print("\(caseName) with HTTP still open: release mute, latch manual until user Play")
+}
+
+var flapping = ReconnectPolicy()
+flapping.begin(now: 0, hasClient: false)
+for time in [4.0, 13.0, 23.0] {
+    let attempt = flapping.next(now: time)!
+    precondition(flapping.observed(.playingOurURI, ticket: attempt, now: time) == .playCurrentURI)
+    flapping.clientChanged(now: time + 0.1, hasClient: true)
+    flapping.renderer(.playingOurURI, now: time + 1, hasClient: true)
+    flapping.position(0, now: time + 1)
+    flapping.position(1, now: time + 3)
+    flapping.clientChanged(now: time + 4.6, hasClient: false)
+}
+precondition(flapping.state == .manual(.attemptsExhausted))
+print("4–5 s HTTP flaps with little RelTime progress: budget not reset")
+
+var limited = ReconnectPolicy()
+limited.begin(now: 100, hasClient: false)
+for time in [104.0, 124.0, 144.0, 164.0, 184.0] {
+    let attempt = limited.next(now: time)!
+    precondition(limited.observed(.playingOurURI, ticket: attempt, now: time) == .playCurrentURI)
+    limited.clientChanged(now: time + 0.1, hasClient: true)
+    for tick in 1...14 {
+        let t = time + Double(tick)
+        limited.renderer(.playingOurURI, now: t, hasClient: true)
+        limited.position(Double(tick), now: t)
+    }
+    precondition(limited.attempts == 0, "continuous playback resets per-drop backoff only")
+    limited.clientChanged(now: time + 15, hasClient: false)
+}
+precondition(limited.next(now: 204) == nil && limited.state == .manual(.attemptsExhausted))
+print("Rolling budget: sixth auto-reconnect within five minutes refused despite five stable intervals")
