@@ -16,9 +16,9 @@ struct ReconnectPolicy {
         }
     }
     enum Effect: Equatable { case playCurrentURI, wait, offerManual }
-    enum Reason: Equatable { case otherSource, noClient, attemptsExhausted }
+    enum Reason: Equatable { case otherSource, noClient, noConfirmation, attemptsExhausted }
     enum State: Equatable {
-        case stopped, connected, scheduled(Double), checking, manual(Reason)
+        case stopped, connected, scheduled(Double), checking, awaitingManualConfirmation(until: Double), manual(Reason)
     }
     struct Ticket: Equatable {
         let generation: Int
@@ -26,6 +26,7 @@ struct ReconnectPolicy {
     }
 
     static let grace = 3.5 // Samsung can briefly close and reopen the initial GET (~1.3 s).
+    private static let manualGrace = 10.0
     private static let backoff = [2.0, 4.0]
     private static let window = 300.0
     private static let maxInWindow = 5
@@ -38,7 +39,6 @@ struct ReconnectPolicy {
     private var graceUntil = 0.0
     private var lastPlayingAt = 0.0
     private var otherSince: Double?
-    private var manualPlayIssued = false
     private var playbackConfirmed = false
     private var progress: (firstTime: Double, first: Double, lastTime: Double, last: Double, advancedAt: Double)?
 
@@ -56,6 +56,7 @@ struct ReconnectPolicy {
     mutating func clientChanged(now: Double, hasClient: Bool) {
         if state == .stopped || explicit { return }
         if case .manual = state { return }
+        if case .awaitingManualConfirmation = state { return } // A GET alone cannot confirm Play.
         if hasClient, state != .connected {
             generation += 1
             explicit = false
@@ -81,23 +82,21 @@ struct ReconnectPolicy {
         otherSince = nil
         progress = nil
         playbackConfirmed = false
-        manualPlayIssued = false
     }
 
     mutating func renderer(_ remote: Remote, now: Double, hasClient: Bool) {
-        if state == .stopped { return }
+        if state == .stopped || explicit { return }
         if case .manual = state { return } // The remote or user must not be overridden by a new GET.
-        if explicit && !manualPlayIssued { return }
+        if case .awaitingManualConfirmation = state {
+            expireManualConfirmation(now: now)
+            guard case .awaitingManualConfirmation = state, remote == .playingOurURI, hasClient else { return }
+            state = .connected
+        }
         switch remote {
         case .playingOurURI:
             otherSince = nil
             lastPlayingAt = now
             if hasClient {
-                if explicit {
-                    generation += 1
-                    explicit = false
-                    state = .connected
-                }
                 playbackConfirmed = state == .connected
             }
         case .stoppedOrOtherSource:
@@ -136,6 +135,7 @@ struct ReconnectPolicy {
 
     mutating func stop() {
         generation += 1
+        explicit = false
         playbackConfirmed = false
         state = .stopped
     }
@@ -144,17 +144,17 @@ struct ReconnectPolicy {
         guard case .manual = state else { return }
         generation += 1
         explicit = true
-        manualPlayIssued = false
         state = .scheduled(now)
     }
 
-    mutating func manualPlayAccepted(_ ticket: Ticket, now: Double) {
-        guard isCurrent(ticket), ticket.explicitlyRequested else { return }
-        resetObservation(now: now)
-        manualPlayIssued = true
+    private mutating func expireManualConfirmation(now: Double) {
+        if case .awaitingManualConfirmation(let deadline) = state, now >= deadline {
+            enterManual(.noConfirmation)
+        }
     }
 
     mutating func next(now: Double) -> Ticket? {
+        expireManualConfirmation(now: now)
         guard case .scheduled(let deadline) = state, now >= deadline else { return nil }
         if !explicit {
             recentAttempts.removeAll { now - $0 >= Self.window }
@@ -189,8 +189,15 @@ struct ReconnectPolicy {
     mutating func finish(_ ticket: Ticket, now: Double, accepted: Bool) -> Effect {
         guard isCurrent(ticket) else { return .wait }
         if ticket.explicitlyRequested {
-            // A deliberate reconnect authorizes one full Play, not a new auto-retry cycle.
-            enterManual(accepted ? .noClient : .attemptsExhausted)
+            if accepted {
+                // No ticket (and no Play) is issued while the monitor waits for
+                // the TV to confirm the single user-requested command.
+                explicit = false
+                resetObservation(now: now)
+                state = .awaitingManualConfirmation(until: now + Self.manualGrace)
+                return .wait
+            }
+            enterManual(.attemptsExhausted)
             return .offerManual
         }
         if attempts <= Self.backoff.count {

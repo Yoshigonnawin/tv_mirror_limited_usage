@@ -72,12 +72,43 @@ for (state, uri) in [("STOPPED", own), ("PAUSED_PLAYBACK", own), ("PLAYING", for
     let explicit = playback.next(now: 10)!
     playback.renderer(.playingOurURI, now: 10.1, hasClient: true)
     precondition(!playback.shouldMuteMac)
-    playback.manualPlayAccepted(explicit, now: 11)
+    precondition(playback.finish(explicit, now: 11, accepted: true) == .wait)
     playback.renderer(.playingOurURI, now: 12, hasClient: true)
     precondition(playback.shouldMuteMac)
     print("\(state) (\(uri)) with HTTP still open: release mute, latch manual until user Play")
 }
 precondition(ReconnectPolicy.Remote(state: "PLAYING", currentURI: "", ourURI: own) == .unavailable)
+
+func awaitingManualPlay() -> ReconnectPolicy {
+    var playback = ReconnectPolicy()
+    playback.begin(now: 0, hasClient: true)
+    playback.renderer(.stoppedOrOtherSource, now: 4, hasClient: true)
+    playback.renderer(.stoppedOrOtherSource, now: 5, hasClient: true)
+    playback.requestManual(now: 10)
+    let ticket = playback.next(now: 10)!
+    precondition(ticket.explicitlyRequested)
+    precondition(playback.finish(ticket, now: 11, accepted: true) == .wait)
+    playback.clientChanged(now: 11.1, hasClient: true) // Immediate GET
+    return playback
+}
+
+for delay in [4.0, 6.0] {
+    var playback = awaitingManualPlay()
+    for t in [12.0, 13.0, 14.6] {
+        precondition(playback.next(now: t) == nil, "no additional command")
+        playback.renderer(.unavailable, now: t, hasClient: true)
+        precondition(playback.state == .awaitingManualConfirmation(until: 21) && !playback.shouldMuteMac)
+    }
+    playback.renderer(.init(state: "PLAYING", currentURI: own, ourURI: own), now: 11 + delay, hasClient: true)
+    precondition(playback.state == .connected && playback.shouldMuteMac)
+    precondition(playback.next(now: 18) == nil)
+}
+var expired = awaitingManualPlay()
+expired.renderer(.playingOurURI, now: 20, hasClient: false)
+precondition(expired.next(now: 21) == nil && expired.state == .manual(.noConfirmation))
+expired.renderer(.playingOurURI, now: 22, hasClient: true)
+precondition(!expired.shouldMuteMac && expired.next(now: 23) == nil)
+print("Manual Play: immediate GET + own PLAYING after 4–6 s → connected and mute, no new Play; 10 s timeout latches manual")
 
 var flapping = ReconnectPolicy()
 flapping.begin(now: 0, hasClient: false)

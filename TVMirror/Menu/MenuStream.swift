@@ -234,12 +234,7 @@ final class MenuStream {
                     guard !Task.isCancelled else { return }
                     clientChanged(s)
                     guard s.reconnect.isCurrent(ticket) else { continue }
-                    onResult?(action, accepted ? "Play подтверждён; ожидаю подключение" : "ТВ больше не подтверждает этот поток")
-                    if ticket.explicitlyRequested && accepted {
-                        s.reconnect.manualPlayAccepted(ticket, now: now())
-                        do { try await Task.sleep(for: .seconds(ReconnectPolicy.grace)) } catch { return }
-                        clientChanged(s)
-                    }
+                    onResult?(action, accepted ? "Команда Play принята; жду ТВ" : "ТВ больше не подтверждает этот поток")
                     finishRecovery(s, ticket: ticket, accepted: accepted)
                 } else {
                     onResult?(action, effect == .offerManual ? "Нужно ручное переподключение" : "ТВ пока не подтвердил поток")
@@ -258,9 +253,11 @@ final class MenuStream {
     private func showRecovery(_ s: Session) {
         switch s.reconnect.state {
         case .scheduled: show(.waiting, "Связь с ТВ прервана; жду повторного подключения…")
+        case .awaitingManualConfirmation: show(.waiting, "Жду подтверждения воспроизведения на ТВ…")
         case .manual(.otherSource): show(.waiting, "ТВ остановлен или выбран другой источник")
         case .manual(.attemptsExhausted): show(.waiting, "ТВ не отвечает или не подтвердил поток")
         case .manual(.noClient): show(.waiting, "ТВ пока не открыл поток; можно переподключить вручную")
+        case .manual(.noConfirmation): show(.waiting, "ТВ не подтвердил воспроизведение; можно переподключить вручную")
         default: break
         }
     }
