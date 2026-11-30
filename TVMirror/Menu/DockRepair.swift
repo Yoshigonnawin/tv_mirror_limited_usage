@@ -59,6 +59,9 @@ enum DockRepair {
             return nil
         }
         return {
+            // Presentation options cover application/full-screen hiding. The
+            // user's own Dock auto-hide preference is separate from those flags.
+            let dockPreferences = UserDefaults(suiteName: "com.apple.dock")
             var removal = DockRepairPolicy.Removal(virtual: virtual)
             var absence = DockRepairPolicy.Absence()
             let deadline = now() + 3
@@ -70,7 +73,8 @@ enum DockRepair {
                 let sample = topology()
                 if removal.stable(sample, at: now()), let sample {
                     let presentation = NSApp.currentSystemPresentationOptions
-                    guard !presentation.contains(.hideDock), !presentation.contains(.autoHideDock) else {
+                    guard let dockPreferences, !dockPreferences.bool(forKey: "autohide"),
+                          !presentation.contains(.hideDock), !presentation.contains(.autoHideDock) else {
                         report("Пропуск: текущий режим macOS скрывает Dock")
                         offerManual()
                         return
