@@ -22,11 +22,25 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var muteMac: Bool { defaults.object(forKey: "menu.muteMac") as? Bool ?? true }
 
     static func run() {
+        let instance: MenuInstance
+        do {
+            switch try MenuInstance.claim(activate: { pid in
+                guard let existing = NSRunningApplication(processIdentifier: pid),
+                      existing.bundleIdentifier == Bundle.main.bundleIdentifier else { return false }
+                return existing.activate()
+            }) {
+            case .primary(let claim): instance = claim
+            case .activatedExisting: return
+            }
+        } catch {
+            stderrLine(error.localizedDescription)
+            exit(1)
+        }
         let app = NSApplication.shared
         let delegate = MenuBarApp()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
-        withExtendedLifetime(delegate) { app.run() }
+        withExtendedLifetime((instance, delegate)) { app.run() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

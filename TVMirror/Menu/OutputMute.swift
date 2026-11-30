@@ -7,7 +7,7 @@ import Foundation
 final class OutputMute {
     private typealias Policy = OutputMutePolicy
 
-    private let directory = LockFiles.home.appendingPathComponent("Library/Application Support/TVMirror/Audio", isDirectory: true)
+    private let directory = LockFiles.supportDirectory.appendingPathComponent("Audio", isDirectory: true)
     private var journalURL: URL { directory.appendingPathComponent("mute-state.json") }
     private var journal = Policy.Journal()
     private var ticket: Int32?
@@ -93,6 +93,11 @@ final class OutputMute {
         else if appliedUID != nil { setStatus(.muted) }
         else if hadJournal && !hasJournal { setStatus(.restored) }
         else if status != .restored { setStatus(.idle) }
+        if journal.devices.isEmpty && !dirty, let ticket {
+            // Ownership of an idle Menu is a separate lock; there is no audio work to protect here.
+            close(ticket)
+            self.ticket = nil
+        }
         if !wanted && journal.devices.isEmpty && !dirty {
             task?.cancel()
             task = nil
@@ -121,11 +126,12 @@ final class OutputMute {
             do {
                 let data = try Data(contentsOf: journalURL)
                 journal = try JSONDecoder().decode(Policy.Journal.self, from: data)
+                dirty = journal.devices.isEmpty // Remove an empty journal left by earlier releases.
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
                 journal = Policy.Journal()
             }
             ticket = fd
-            keep = true // Held for this instance's lifetime, including idle crash recovery.
+            keep = true
             return true
         } catch {
             warn("Автоглушение недоступно: \(error.localizedDescription)")
@@ -306,9 +312,14 @@ final class OutputMute {
     private func persist() -> Bool {
         guard dirty else { return true }
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-            try JSONEncoder().encode(journal).write(to: journalURL, options: .atomic)
+            if journal.devices.isEmpty {
+                do { try FileManager.default.removeItem(at: journalURL) }
+                catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {}
+            } else {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                try JSONEncoder().encode(journal).write(to: journalURL, options: .atomic)
+            }
             dirty = false
             return true
         } catch {

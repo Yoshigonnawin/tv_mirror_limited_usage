@@ -5,8 +5,9 @@ import os
 enum LockFiles {
     static let home = FileManager.default.homeDirectoryForCurrentUser
 
-    static func openFile(_ name: String, create: Bool) throws -> Int32? {
-        let dir = home.appendingPathComponent("Library/Application Support/TVMirror", isDirectory: true)
+    static let supportDirectory = home.appendingPathComponent("Library/Application Support/TVMirror", isDirectory: true)
+
+    static func openFile(_ name: String, create: Bool, directory dir: URL = supportDirectory) throws -> Int32? {
         if create { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
         let path = dir.appendingPathComponent(name).path
         let fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT : 0), 0o600)
