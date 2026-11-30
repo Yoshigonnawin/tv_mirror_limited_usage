@@ -118,6 +118,10 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) { updateStatus() }
 
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        log("display: topology changed; screens=\(NSScreen.screens.count), main=\(CGMainDisplayID()), app policy=\(NSApp.activationPolicy().rawValue)")
+    }
+
     @objc private nonisolated func receivedReopen(_ notification: Notification) {
         // Distributed notifications can be delivered on a different thread.
         Task { @MainActor [weak self] in self?.requestControls("Повторное открытие приложения") }
@@ -142,8 +146,9 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             controls.onClose = { [weak self] in
                 self?.record("Окно управления", "Закрыто; приложение осталось запущено")
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.controlWindow?.window.isVisible == false else { return }
-                    NSApp.setActivationPolicy(.accessory)
+                    guard let self, let window = self.controlWindow?.window,
+                          !window.isVisible, !window.isMiniaturized else { return }
+                    self.setControlActivationPolicy(.accessory)
                 }
             }
             controlWindow = controls
@@ -151,7 +156,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let controls = controlWindow else { return }
         refreshLoginStatus()
         controls.update(controlState)
-        NSApp.setActivationPolicy(.regular)
+        setControlActivationPolicy(.regular)
         if NSApp.isHidden { NSApp.unhide(nil) }
         if controls.window.isMiniaturized { controls.window.deminiaturize(nil) }
         NSApp.activate()
@@ -160,6 +165,13 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // forward immediately instead of relying on the Dock or the menu-bar icon.
         controls.window.orderFrontRegardless()
         record("Окно управления", reason)
+    }
+
+    private func setControlActivationPolicy(_ policy: NSApplication.ActivationPolicy) {
+        guard NSApp.activationPolicy() != policy else { return }
+        let name = policy == .regular ? "regular" : "accessory"
+        let changed = NSApp.setActivationPolicy(policy)
+        log("dock: control window requested \(name), \(changed ? "accepted" : "rejected")")
     }
 
     private func installAppMenu() {

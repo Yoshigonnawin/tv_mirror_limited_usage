@@ -74,8 +74,9 @@ final class VirtualDisplay {
 
     func close() {
         guard handle != nil else { return }
+        let main = CGMainDisplayID()
         handle = nil
-        log("second display: virtual monitor removed")
+        log("second display: released virtual monitor \(displayID); main before release=\(main)")
     }
 
     deinit { close() }
