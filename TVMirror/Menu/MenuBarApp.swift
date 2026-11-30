@@ -1,17 +1,22 @@
 import AppKit
+import CoreServices
 import os
 import ServiceManagement
 
 @MainActor
 final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let stream = MenuStream()
-    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let menu = NSMenu()
     private let defaults = UserDefaults.standard
     private var tvs: [TV] = []
     private var discoverTask: Task<Void, Never>?
     private var quitting = false
     private var shutdown: Shutdown?
+    private var controlWindow: ControlWindow?
+    private var presentation = ControlWindowPresentation()
+    private var openAfterModal = false
+    private var loginEnabled = false
     private var statusLine: NSMenuItem?
     private var recentActions: [IssueReport.Action] = []
     private var recentErrors: [String] = []
@@ -21,13 +26,24 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var extend: Bool { defaults.object(forKey: "menu.extend") as? Bool ?? true }
     private var muteMac: Bool { defaults.object(forKey: "menu.muteMac") as? Bool ?? true }
 
+    private static let reopenRequest = Notification.Name("local.tvmirror.menu.show-controls")
+
     static func run() {
+        // Register before advertising ownership so even an early second launch
+        // can deliver its explicit reopen request. Only the winner creates UI.
+        let delegate = MenuBarApp()
+        let notifications = DistributedNotificationCenter.default()
+        notifications.addObserver(delegate, selector: #selector(receivedReopen(_:)),
+                                  name: reopenRequest, object: String(getpid()), suspensionBehavior: .deliverImmediately)
+        defer { notifications.removeObserver(delegate) }
         let instance: MenuInstance
         do {
             switch try MenuInstance.claim(activate: { pid in
                 guard let existing = NSRunningApplication(processIdentifier: pid),
                       existing.bundleIdentifier == Bundle.main.bundleIdentifier else { return false }
-                return existing.activate()
+                notifications.postNotificationName(reopenRequest, object: String(pid), userInfo: nil, deliverImmediately: true)
+                _ = existing.activate()
+                return true // The receiver promotes itself and brings its window forward.
             }) {
             case .primary(let claim): instance = claim
             case .activatedExisting: return
@@ -37,13 +53,17 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             exit(1)
         }
         let app = NSApplication.shared
-        let delegate = MenuBarApp()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
         withExtendedLifetime((instance, delegate)) { app.run() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let atLogin = ControlWindowPresentation.isLoginLaunch(
+            eventID: event?.eventID, launchProperty: event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue)
+        refreshLoginStatus()
+        installAppMenu()
         menu.delegate = self
         menu.autoenablesItems = false
         statusItem.menu = menu
@@ -66,9 +86,94 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         shutdown.watchSignals()
         stream.outputMute.prepare(enabled: muteMac)
         updateStatus()
-        if let previous = Self.takeCleanupNotice() {
+        let previous = Self.takeCleanupNotice()
+        if presentation.finishLaunching(atLogin: atLogin, incompleteCleanup: previous != nil) {
+            presentControls(previous == nil ? "Открыто при запуске" : "Незавершённая очистка")
+        }
+        if let previous {
             notice("Предыдущее завершение TVMirror не было полным", previous)
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        requestControls("Повторное открытие приложения")
+        return false
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    @objc private nonisolated func receivedReopen(_ notification: Notification) {
+        // Distributed notifications can be delivered on a different thread.
+        Task { @MainActor [weak self] in self?.requestControls("Повторное открытие приложения") }
+    }
+
+    @objc private func openControls() { requestControls("Из меню") }
+
+    private func requestControls(_ reason: String) {
+        if presentation.reopen() { presentControls(reason) }
+    }
+
+    private func presentControls(_ reason: String) {
+        guard !quitting else { return }
+        if let modal = NSApp.modalWindow {
+            openAfterModal = true
+            NSApp.activate()
+            modal.orderFrontRegardless()
+            return
+        }
+        if controlWindow == nil {
+            let controls = ControlWindow(target: self)
+            controls.onClose = { [weak self] in
+                self?.record("Окно управления", "Закрыто; приложение осталось запущено")
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.controlWindow?.window.isVisible == false else { return }
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            }
+            controlWindow = controls
+        }
+        guard let controls = controlWindow else { return }
+        refreshLoginStatus()
+        controls.update(controlState)
+        NSApp.setActivationPolicy(.regular)
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if controls.window.isMiniaturized { controls.window.deminiaturize(nil) }
+        NSApp.activate()
+        controls.window.makeKeyAndOrderFront(nil)
+        // activate() is cooperative on modern macOS; also order the requested window
+        // forward immediately instead of relying on the Dock or the menu-bar icon.
+        controls.window.orderFrontRegardless()
+        record("Окно управления", reason)
+    }
+
+    private func installAppMenu() {
+        let bar = NSMenu()
+        let app = submenu(bar, "TVMirror")
+        add(app, "Окно управления", #selector(openControls))
+        app.addItem(.separator())
+        add(app, "Выйти из TVMirror", #selector(quit)).keyEquivalent = "q"
+        NSApp.mainMenu = bar
+    }
+
+    private var controlState: MenuControls {
+        let idle = stream.session == nil && !quitting
+        let audio = stream.outputMute
+        var choices = tvs.map { MenuControls.TVChoice(title: $0.label, ip: $0.ip) }
+        if let selectedIP {
+            if !choices.contains(where: { $0.ip == selectedIP }) {
+                choices.insert(.init(title: "Сохранённый телевизор", ip: selectedIP), at: 0)
+            }
+        } else {
+            choices.insert(.init(title: "Выберите телевизор", ip: nil), at: 0)
+        }
+        return MenuControls(status: stream.status, canStart: idle,
+                            canStop: !idle && stream.phase != .stopping && !quitting,
+                            canReconnect: stream.canReconnect && !quitting, extend: extend,
+                            televisions: choices, selectedIP: selectedIP, searching: discoverTask != nil,
+                            canSearch: discoverTask == nil && !quitting, muteMac: muteMac,
+                            audioStatus: audio.status.title,
+                            restoreTitle: audio.hasJournal ? (audio.status == .needsAttention ? "Вернуть звук Mac — Повторить" : "Вернуть звук Mac") : nil,
+                            loginEnabled: loginEnabled, quitting: quitting)
     }
 
     private func updateStatus() {
@@ -84,53 +189,53 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.image = image
         statusItem.button?.toolTip = [stream.status, stream.outputMute.status.title].compactMap { $0 }.joined(separator: "\n")
         statusLine?.title = stream.status
+        if let controlWindow, controlWindow.window.isVisible { controlWindow.update(controlState) }
+        let audio = stream.outputMute.status
+        if presentation.observeAudioWarning(audio == .needsAttention || audio == .waitingForDevice) {
+            presentControls("Предупреждение о звуке")
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let status = NSMenuItem(title: stream.status, action: nil, keyEquivalent: "")
+        refreshLoginStatus()
+        let state = controlState
+        let status = NSMenuItem(title: state.status, action: nil, keyEquivalent: "")
         menu.addItem(status)
         statusLine = status
+        add(menu, "Окно управления…", #selector(openControls), enabled: !state.quitting)
         menu.addItem(.separator())
-        let idle = stream.session == nil && !quitting
-        add(menu, "▶ Интерактив", #selector(interactive), enabled: idle)
-        let cinema = add(menu, "▶ Кино — для фильмов, ≈ 4 с", #selector(kino), enabled: idle)
+        add(menu, "▶ Интерактив", #selector(interactive), enabled: state.canStart)
+        let cinema = add(menu, "▶ Кино — для фильмов, ≈ 4 с", #selector(kino), enabled: state.canStart)
         cinema.toolTip = "Без провалов звука из-за догона; задержка по замеру на UE43M5550."
-        add(menu, "■ Стоп", #selector(stop), enabled: !idle && stream.phase != .stopping && !quitting)
-        if stream.canReconnect { add(menu, "Переподключить", #selector(reconnect), enabled: !quitting) }
+        add(menu, "■ Стоп", #selector(stop), enabled: state.canStop)
+        if state.canReconnect { add(menu, "Переподключить", #selector(reconnect)) }
 
         let mode = submenu(menu, "Режим")
-        add(mode, "Расширить", #selector(changeMode(_:)), represented: true, checked: extend, enabled: idle)
-        add(mode, "Дублировать", #selector(changeMode(_:)), represented: false, checked: !extend, enabled: idle)
+        add(mode, "Расширить", #selector(changeMode(_:)), represented: true, checked: state.extend, enabled: state.canStart)
+        add(mode, "Дублировать", #selector(changeMode(_:)), represented: false, checked: !state.extend, enabled: state.canStart)
         let television = submenu(menu, "Телевизор")
-        for tv in tvs {
-            add(television, tv.label, #selector(selectTV(_:)), represented: tv.ip, checked: tv.ip == selectedIP, enabled: idle)
+        for tv in state.televisions where tv.ip != nil {
+            add(television, tv.title, #selector(selectTV(_:)), represented: tv.ip,
+                checked: tv.ip == state.selectedIP, enabled: state.canStart)
         }
-        if selectedIP != nil && !tvs.contains(where: { $0.ip == selectedIP }) {
-            let saved = NSMenuItem(title: "Сохранённый телевизор", action: nil, keyEquivalent: "")
-            saved.state = .on
-            television.addItem(saved)
-        }
-        add(television, discoverTask == nil ? "Обновить список" : "Поиск…", #selector(discover),
-            enabled: discoverTask == nil && !quitting)
-        add(television, "Ввести IP…", #selector(enterIP), enabled: idle)
+        add(television, state.searching ? "Поиск…" : "Обновить список", #selector(discover), enabled: state.canSearch)
+        add(television, "Ввести IP…", #selector(enterIP), enabled: state.canStart)
         menu.addItem(.separator())
-        add(menu, "Глушить звук Mac во время трансляции", #selector(toggleMuteMac), checked: muteMac, enabled: !quitting)
-        if let audio = stream.outputMute.status.title {
+        add(menu, "Глушить звук Mac во время трансляции", #selector(toggleMuteMac), checked: state.muteMac, enabled: !state.quitting)
+        if let audio = state.audioStatus {
             let item = NSMenuItem(title: audio, action: nil, keyEquivalent: "")
             item.isEnabled = false
             menu.addItem(item)
         }
-        if stream.outputMute.hasJournal {
-            let title = stream.outputMute.status == .needsAttention ? "Вернуть звук Mac — Повторить" : "Вернуть звук Mac"
+        if let title = state.restoreTitle {
             add(menu, title, #selector(restoreMacSound))
         }
         add(menu, "Открыть лог", #selector(openLog))
-        add(menu, "Что-то не работает…", #selector(reportIssue), enabled: !quitting)
+        add(menu, "Что-то не работает…", #selector(reportIssue), enabled: !state.quitting)
         add(menu, "Показать отчёты в Finder", #selector(showReports))
-        let login = SMAppService.mainApp.status
-        add(menu, "Запускать при входе", #selector(toggleLogin), checked: login == .enabled || login == .requiresApproval)
-        add(menu, "Выйти", #selector(quit), enabled: !quitting)
+        add(menu, "Запускать при входе", #selector(toggleLogin), checked: state.loginEnabled)
+        add(menu, "Выйти", #selector(quit), enabled: !state.quitting)
     }
 
     @discardableResult
@@ -171,11 +276,11 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         deviceNames.insert(tv.label)
     }
 
-    @objc private func kino() { start(.kino) }
-    @objc private func interactive() { start(.interactive) }
+    @objc func kino() { start(.kino) }
+    @objc func interactive() { start(.interactive) }
 
     private func start(_ preset: ViewingPreset) {
-        guard !quitting else { return }
+        guard stream.session == nil, !quitting else { return }
         let action = preset.title
         guard let ip = selectedIP else {
             record(action, "Ошибка: телевизор не выбран")
@@ -186,41 +291,61 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stream.start(preset, extend: extend, ip: ip, discoveredTV: tvs.first { $0.ip == ip })
     }
 
-    @objc private func stop() {
+    @objc func stop() {
+        guard stream.session != nil, stream.phase != .stopping, !quitting else { return }
         record("Стоп", "Запрошена остановка")
         stream.stop()
     }
 
-    @objc private func reconnect() {
+    @objc func reconnect() {
+        guard stream.canReconnect, !quitting else { return }
         record("Переподключить", "Запрошено пользователем")
         stream.reconnect()
     }
 
-    @objc private func toggleMuteMac() {
+    @objc func toggleMuteMac() {
+        guard !quitting else { return }
         let enabled = !muteMac
         defaults.set(enabled, forKey: "menu.muteMac")
         record("Глушить звук Mac", enabled ? "Включено" : "Выключено")
         stream.outputMute.setEnabled(enabled)
+        updateStatus()
     }
 
-    @objc private func restoreMacSound() {
+    @objc func restoreMacSound() {
         record("Вернуть звук Mac", "Запрошена проверка и восстановление")
         stream.outputMute.restoreNow()
+        updateStatus()
     }
 
-    @objc private func changeMode(_ sender: NSMenuItem) {
-        guard let extend = sender.representedObject as? Bool else { return }
+    @objc func changeMode(_ sender: Any) {
+        guard stream.session == nil, !quitting else { return }
+        let value: Bool?
+        if let segments = sender as? NSSegmentedControl, segments.selectedSegment >= 0 {
+            value = segments.selectedSegment == 0
+        } else {
+            value = (sender as? NSMenuItem)?.representedObject as? Bool
+        }
+        guard let extend = value else { return }
         defaults.set(extend, forKey: "menu.extend")
         record("Режим", extend ? "Расширить" : "Дублировать")
+        updateStatus()
     }
 
-    @objc private func selectTV(_ sender: NSMenuItem) {
-        guard let ip = sender.representedObject as? String else { return }
+    @objc func selectTV(_ sender: Any) {
+        guard stream.session == nil, !quitting else { return }
+        let item = (sender as? NSPopUpButton)?.selectedItem ?? sender as? NSMenuItem
+        guard let ip = item?.representedObject as? String else { updateStatus(); return }
+        saveTV(ip, action: "Выбор ТВ", outcome: "Телевизор выбран")
+    }
+
+    private func saveTV(_ ip: String, action: String, outcome: String) {
         defaults.set(ip, forKey: "menu.tvIP")
-        record("Выбор ТВ", "Телевизор выбран")
+        record(action, outcome)
+        updateStatus()
     }
 
-    @objc private func discover() {
+    @objc func discover() {
         guard discoverTask == nil, !quitting else { return }
         record("Обновить список", "Поиск запущен")
         discoverTask = Task {
@@ -229,6 +354,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard !Task.isCancelled else { return }
             tvs = found
             for tv in found { rememberName(tv) }
+            updateStatus()
             if blocked {
                 record("Обновить список", "Ошибка: нет доступа к локальной сети")
                 notice("Нет доступа к локальной сети", "Разрешите TVMirror Menu доступ в настройках macOS и повторите поиск.")
@@ -236,9 +362,11 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 record("Обновить список", "Найдено: \(found.count)")
             }
         }
+        updateStatus()
     }
 
-    @objc private func enterIP() {
+    @objc func enterIP() {
+        guard stream.session == nil, !quitting else { return }
         let alert = NSAlert()
         alert.messageText = "IP-адрес телевизора"
         alert.informativeText = "Введите локальный IPv4 из настроек телевизора."
@@ -248,24 +376,23 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: "Сохранить")
         alert.addButton(withTitle: "Отмена")
         alert.window.initialFirstResponder = field
-        NSApp.activate()
-        guard alert.runModal() == .alertFirstButtonReturn else { record("Ввести IP", "Отменено"); return }
+        guard runModal(alert) == .alertFirstButtonReturn else { record("Ввести IP", "Отменено"); return }
         let ip = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isPrivateIPv4(ip) else {
             record("Ввести IP", "Ошибка: нужен локальный IPv4")
             notice("Некорректный IP", "Нужен частный IPv4-адрес телевизора.")
             return
         }
-        defaults.set(ip, forKey: "menu.tvIP")
-        record("Ввести IP", "Адрес сохранён")
+        saveTV(ip, action: "Ввести IP", outcome: "Адрес сохранён")
     }
 
-    @objc private func openLog() {
+    @objc func openLog() {
         let opened = NSWorkspace.shared.open(Log.shared.fileURL)
         record("Открыть лог", opened ? "Открыт" : "Ошибка открытия")
     }
 
-    @objc private func reportIssue() {
+    @objc func reportIssue() {
+        guard !quitting else { return }
         let recent = recentActions.reversed().map(\.action).filter {
             !["Что-то не работает", "Показать отчёты"].contains($0)
         }
@@ -302,8 +429,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scroll.documentView = comment
         for view in [choiceLabel, choice, commentLabel, scroll] as [NSView] { form.addSubview(view) }
         alert.accessoryView = form
-        NSApp.activate()
-        guard alert.runModal() == .alertFirstButtonReturn else { record("Что-то не работает", "Отменено"); return }
+        guard runModal(alert) == .alertFirstButtonReturn else { record("Что-то не работает", "Отменено"); return }
 
         record("Что-то не работает", "Сохранение локального отчёта")
         let report = makeReport(issue: choice.titleOfSelectedItem ?? "Другое", comment: String(comment.string.prefix(4000)))
@@ -315,7 +441,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             saved.informativeText = "JSON и текст доступны в папке отчётов. Ничего не отправлено."
             saved.addButton(withTitle: "OK")
             saved.addButton(withTitle: "Показать отчёты в Finder")
-            if saved.runModal() == .alertSecondButtonReturn { showReports() }
+            if runModal(saved) == .alertSecondButtonReturn { showReports() }
         } catch {
             record("Что-то не работает", "Ошибка: \(error.localizedDescription)")
             notice("Не удалось сохранить отчёт", "Проверьте доступ к папке отчётов и свободное место на диске.")
@@ -338,7 +464,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                            logTail: Log.shared.lines, identifiers: Array(deviceNames))
     }
 
-    @objc private func showReports() {
+    @objc func showReports() {
         do {
             try IssueReportStore.prepare()
             let opened = NSWorkspace.shared.open(IssueReportStore.directory)
@@ -348,7 +474,9 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func toggleLogin() {
+    @objc func toggleLogin() {
+        guard !quitting else { return }
+        defer { refreshLoginStatus(); updateStatus() }
         let service = SMAppService.mainApp
         do {
             if service.status == .enabled || service.status == .requiresApproval {
@@ -365,12 +493,18 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func quit() { NSApp.terminate(nil) }
+    private func refreshLoginStatus() {
+        let login = SMAppService.mainApp.status
+        loginEnabled = login == .enabled || login == .requiresApproval
+    }
+
+    @objc func quit() { NSApp.terminate(nil) }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !quitting else { return .terminateLater }
         guard let shutdown else { return .terminateNow }
         quitting = true
+        updateStatus()
         // The same independent watchdog handles Quit and signals, even if main is blocked.
         shutdown.request(0)
         return .terminateLater
@@ -418,7 +552,17 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.messageText = title
         alert.informativeText = text
         alert.addButton(withTitle: "OK")
+        _ = runModal(alert)
+    }
+
+    private func runModal(_ alert: NSAlert) -> NSApplication.ModalResponse {
         NSApp.activate()
-        alert.runModal()
+        defer {
+            if openAfterModal {
+                openAfterModal = false
+                presentControls("Открыто после диалога")
+            }
+        }
+        return alert.runModal()
     }
 }
