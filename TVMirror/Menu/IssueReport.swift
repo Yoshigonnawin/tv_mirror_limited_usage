@@ -36,18 +36,19 @@ struct IssueReport: Encodable {
     init(time: Date, build: Build, issue: String, comment: String, state: State,
          actions: [Action], logTail: [String], identifiers: [String]) {
         func clean(_ text: String) -> String { Redact.report(text, identifiers: identifiers) }
+        func diagnostic(_ text: String) -> String { Redact.diagnostic(text, identifiers: identifiers) }
         func number(_ value: Double?) -> Double? { value.flatMap { $0.isFinite ? $0 : nil } }
         self.time = time
-        self.build = Build(version: clean(build.version), commit: clean(build.commit))
-        self.issue = clean(issue)
+        self.build = Build(version: diagnostic(build.version), commit: diagnostic(build.commit))
+        self.issue = diagnostic(issue)
         self.comment = clean(comment)
-        self.state = State(status: clean(state.status), preset: state.preset.map(clean), mode: clean(state.mode),
+        self.state = State(status: diagnostic(state.status), preset: state.preset.map(diagnostic), mode: diagnostic(state.mode),
                            tvModel: Self.safeModel(state.tvModel), latencySeconds: number(state.latencySeconds),
                             fps: number(state.fps), bitrateKbps: number(state.bitrateKbps),
                             muteMacDuringStreaming: state.muteMacDuringStreaming,
-                           errors: state.errors.suffix(12).map(clean))
-        self.actions = actions.suffix(40).map { Action(time: $0.time, action: clean($0.action), result: clean($0.result)) }
-        self.logTail = logTail.suffix(300).map(clean)
+                            errors: state.errors.suffix(12).map(diagnostic))
+        self.actions = actions.suffix(40).map { Action(time: $0.time, action: diagnostic($0.action), result: diagnostic($0.result)) }
+        self.logTail = logTail.suffix(300).map(diagnostic)
     }
 
     /// Never substitute a renderer's free-form friendly name for a model number.

@@ -90,6 +90,27 @@ enum Redact {
     private static let reportIPv6 = try! NSRegularExpression(
         pattern: #"(?i)(?<![\p{L}0-9:])(?:[0-9a-f]{0,4}:){2,7}(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-f]{0,4})(?:%[a-z0-9_.-]+)?(?![\p{L}0-9:])"#)
     private static let reportIPv4 = try! NSRegularExpression(pattern: #"(?i)(?<![0-9.])(?:[0-9]{1,3}|x)(?:\.(?:[0-9]{1,3}|x)){3}(?![0-9.])"#)
+    private static let diagnosticPath = try! NSRegularExpression(
+        pattern: #"(?i)\bfile:|(?<![\p{L}\p{N}_])(?:~|\.{1,2})?/(?=[^\r\n<>])|\b[a-z_][a-z0-9._-]*/[^\s<>/]+"#)
+    private static let logTimestamp = try! NSRegularExpression(pattern: #"^\d{2}:\d{2}:\d{2}(?:\.\d{3})? "#)
+
+    /// Localized errors may contain unquoted paths with spaces. Omit the entire
+    /// diagnostic field instead of guessing where a path stops; preserve log time.
+    static func diagnostic(_ message: String, identifiers: [String]) -> String {
+        let withoutURLs = replace(reportURL, in: message) { parts in
+            // Keep a marker for file URLs: their unquoted tail may still be a path.
+            parts[0].lowercased().hasPrefix("file:") ? "file:" : "<URL>"
+        }
+        let text = replace(percentEscapes, in: withoutURLs) { $0[0].removingPercentEncoding ?? $0[0] }
+        let sanitized = replace(reportURL, in: text) { $0[0].lowercased().hasPrefix("file:") ? "file:" : "<URL>" }
+        let range = NSRange(sanitized.startIndex..., in: sanitized)
+        if diagnosticPath.firstMatch(in: sanitized, range: range) != nil {
+            let time = logTimestamp.firstMatch(in: sanitized, range: range)
+                .flatMap { Range($0.range, in: sanitized) }.map { String(sanitized[$0]) } ?? ""
+            return time + "<диагностика скрыта: путь>"
+        }
+        return report(sanitized, identifiers: identifiers)
+    }
 
     /// Export stricter than the live log: even loopback IPs and masked LAN suffixes are removed.
     static func report(_ message: String, identifiers: [String]) -> String {
