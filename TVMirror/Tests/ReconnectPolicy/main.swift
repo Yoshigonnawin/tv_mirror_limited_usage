@@ -50,18 +50,20 @@ precondition(policy.state == .manual(.attemptsExhausted) && policy.next(now: 140
 policy.clientChanged(now: 141, hasClient: true)
 precondition(policy.state == .manual(.attemptsExhausted))
 
-for caseName in ["STOPPED", "PAUSED", "foreign URI"] {
+let own = "our-stream", foreign = "another-source"
+for (state, uri) in [("STOPPED", own), ("PAUSED_PLAYBACK", own), ("PLAYING", foreign), ("TRANSITIONING", foreign)] {
+    let remote = ReconnectPolicy.Remote(state: state, currentURI: uri, ourURI: own)
     var playback = ReconnectPolicy()
     playback.begin(now: 0, hasClient: true)
     precondition(!playback.shouldMuteMac, "TCP alone is not playback")
-    playback.renderer(.stoppedOrOtherSource, now: 1, hasClient: true)
+    playback.renderer(remote, now: 1, hasClient: true)
     playback.renderer(.unavailable, now: 2, hasClient: true) // TRANSITIONING during startup
     precondition(playback.state == .connected)
-    playback.renderer(.playingOurURI, now: 3, hasClient: true)
+    playback.renderer(.init(state: "PLAYING", currentURI: own, ourURI: own), now: 3, hasClient: true)
     precondition(playback.shouldMuteMac)
-    playback.renderer(.stoppedOrOtherSource, now: 5, hasClient: true)
+    playback.renderer(remote, now: 5, hasClient: true)
     precondition(playback.shouldMuteMac, "debounce a single answer")
-    playback.renderer(.stoppedOrOtherSource, now: 6, hasClient: true)
+    playback.renderer(remote, now: 6, hasClient: true)
     precondition(playback.state == .manual(.otherSource) && !playback.shouldMuteMac)
     playback.clientChanged(now: 7, hasClient: true)
     playback.renderer(.playingOurURI, now: 8, hasClient: true)
@@ -73,8 +75,9 @@ for caseName in ["STOPPED", "PAUSED", "foreign URI"] {
     playback.manualPlayAccepted(explicit, now: 11)
     playback.renderer(.playingOurURI, now: 12, hasClient: true)
     precondition(playback.shouldMuteMac)
-    print("\(caseName) with HTTP still open: release mute, latch manual until user Play")
+    print("\(state) (\(uri)) with HTTP still open: release mute, latch manual until user Play")
 }
+precondition(ReconnectPolicy.Remote(state: "PLAYING", currentURI: "", ourURI: own) == .unavailable)
 
 var flapping = ReconnectPolicy()
 flapping.begin(now: 0, hasClient: false)

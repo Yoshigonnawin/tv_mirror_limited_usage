@@ -1,6 +1,20 @@
 /// Clock and renderer observations are injected; this policy never performs I/O.
 struct ReconnectPolicy {
-    enum Remote: Equatable { case playingOurURI, stoppedOrOtherSource, unavailable }
+    enum Remote: Equatable {
+        case playingOurURI, stoppedOrOtherSource, unavailable
+
+        init(state: String?, currentURI: String?, ourURI: String) {
+            if ["STOPPED", "PAUSED_PLAYBACK", "NO_MEDIA_PRESENT"].contains(state ?? "") {
+                self = .stoppedOrOtherSource
+            } else if let currentURI, !currentURI.isEmpty, currentURI != ourURI {
+                self = .stoppedOrOtherSource
+            } else if state == "PLAYING", currentURI == ourURI {
+                self = .playingOurURI
+            } else {
+                self = .unavailable
+            }
+        }
+    }
     enum Effect: Equatable { case playCurrentURI, wait, offerManual }
     enum Reason: Equatable { case otherSource, noClient, attemptsExhausted }
     enum State: Equatable {

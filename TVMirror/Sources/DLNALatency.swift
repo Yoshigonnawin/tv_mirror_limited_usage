@@ -115,7 +115,7 @@ final class DLNALatency {
                 telemetry.recordState(state, at: received)
                 applyRate(at: received)
                 if let onTransport {
-                    let uri = state == "PLAYING" ? await DLNA.currentURI(tv) : nil
+                    let uri = state == "PLAYING" || state == "TRANSITIONING" ? await DLNA.currentURI(tv) : nil
                     guard !Task.isCancelled else { return }
                     onTransport(state, uri, now())
                 }

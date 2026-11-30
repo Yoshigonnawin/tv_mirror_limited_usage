@@ -147,7 +147,7 @@ final class MenuStream {
                     guard let self, let s, self.session === s, self.phase != .stopping else { return }
                     let hasClient = s.server.tsCount(from: s.ip) > 0
                     s.reconnect.clientChanged(now: time, hasClient: hasClient)
-                    s.reconnect.renderer(Self.renderer(state, currentURI: current, ourURI: uri), now: time, hasClient: hasClient)
+                    s.reconnect.renderer(.init(state: state, currentURI: current, ourURI: uri), now: time, hasClient: hasClient)
                     self.updatePlayback(s)
                 }
                 monitor.onPosition = { [weak s] rel, time in s?.reconnect.position(rel, now: time) }
@@ -169,16 +169,6 @@ final class MenuStream {
         let hasClient = s.server.tsCount(from: s.ip) > 0
         s.reconnect.clientChanged(now: now(), hasClient: hasClient)
         updatePlayback(s)
-    }
-
-    private static func renderer(_ state: String?, currentURI: String?, ourURI: String) -> ReconnectPolicy.Remote {
-        switch state {
-        case "STOPPED", "PAUSED_PLAYBACK", "NO_MEDIA_PRESENT": return .stoppedOrOtherSource
-        case "PLAYING":
-            guard let currentURI else { return .unavailable }
-            return currentURI == ourURI ? .playingOurURI : .stoppedOrOtherSource
-        default: return .unavailable
-        }
     }
 
     private func updatePlayback(_ s: Session) {
@@ -212,8 +202,8 @@ final class MenuStream {
                     effect = .playCurrentURI
                 } else {
                     let state = await DLNA.transportState(tv)
-                    let current = state == "PLAYING" ? await DLNA.currentURI(tv) : nil
-                    let remote = Self.renderer(state, currentURI: current, ourURI: uri)
+                    let current = state == "PLAYING" || state == "TRANSITIONING" ? await DLNA.currentURI(tv) : nil
+                    let remote = ReconnectPolicy.Remote(state: state, currentURI: current, ourURI: uri)
                     guard !Task.isCancelled else { return }
                     clientChanged(s)
                     guard s.reconnect.isCurrent(ticket) else { continue }
