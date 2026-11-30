@@ -23,6 +23,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private weak var menuVolume: TVVolumeView?
     private var mediaTapFailed = false
     private var mediaKeysActive = false
+    private var explainedUnavailableTVMute = false
     private var offerDockRestart = false
     private var recentActions: [IssueReport.Action] = []
     private var recentErrors: [String] = []
@@ -491,7 +492,10 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var mediaKeyHint: String? {
         guard wantsMediaKeys else { return nil }
-        if mediaKeysActive { return "Клавиши управляют ТВ" }
+        if mediaKeysActive {
+            return stream.tvAudio.state?.muteUnavailable == true
+                ? "Клавиши +/− управляют ТВ; \(TVAudio.State.muteUnavailableTitle)" : "Клавиши управляют ТВ"
+        }
         if mediaTapFailed || !AXIsProcessTrusted() { return "Клавиши недоступны — используйте слайдер ТВ" }
         return "Клавиши работают, пока Menu глушит Mac"
     }
@@ -513,6 +517,9 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if mediaKeysActive != wasActive {
             log("audio: TV volume key routing \(mediaKeysActive ? "active" : "inactive")")
         }
+        if !mediaKeysActive || stream.tvAudio.state?.muteUnavailable != true {
+            explainedUnavailableTVMute = false
+        }
     }
 
     private func routeMediaKey(_ event: MediaVolumeKey) -> Bool {
@@ -523,11 +530,29 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .up: stream.tvAudio.step(.up)
             case .down: stream.tvAudio.step(.down)
             case .mute:
-                if !event.repeated { stream.tvAudio.toggleMute() }
+                if !event.repeated {
+                    if stream.tvAudio.state?.muteUnavailable == true {
+                        explainUnavailableTVMute()
+                    } else {
+                        stream.tvAudio.toggleMute()
+                    }
+                }
             }
         }
         // Consume the paired up event too; unrelated media keys pass through.
         return true
+    }
+
+    private func explainUnavailableTVMute() {
+        guard !explainedUnavailableTVMute else { return }
+        explainedUnavailableTVMute = true
+        // Do not open AppKit windows synchronously from the event tap callback.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.mediaKeysActive, self.stream.tvAudio.state?.muteUnavailable == true else { return }
+            let message = TVAudio.State.muteUnavailableTitle
+            self.record("Звук ТВ", message)
+            if self.controlWindow?.window.isVisible != true || NSApp.isHidden { self.requestControls(message) }
+        }
     }
 
     @objc func changeMode(_ sender: Any) {

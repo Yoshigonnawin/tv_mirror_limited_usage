@@ -5,11 +5,13 @@ import Foundation
 @MainActor
 final class TVAudio {
     struct State: Equatable {
+        static let muteUnavailableTitle = "Mute ТВ недоступен"
         var probing: Bool
         var range: RenderingControl.VolumeRange = .standard
         var volume: Int?
         var muted: Bool?
         var volumeRevision = 0
+        var muteUnavailable: Bool { volume != nil && muted == nil }
 
         var title: String {
             if let volume { return "Громкость ТВ: \(range.label(volume))" + (muted == true ? " (без звука)" : "") }

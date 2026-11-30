@@ -5,6 +5,7 @@ final class TVVolumeView: NSStackView {
     private let label = NSTextField(labelWithString: "")
     private let slider: NSSlider
     private let mute: NSButton
+    private let muteUnavailable = NSTextField(labelWithString: TVAudio.State.muteUnavailableTitle)
     private var previousVolume: Int?
     private var previousRevision: Int?
     private var previousRange: RenderingControl.VolumeRange?
@@ -21,7 +22,10 @@ final class TVVolumeView: NSStackView {
         slider.setAccessibilityLabel("Громкость ТВ")
         slider.widthAnchor.constraint(equalToConstant: 100).isActive = true
         mute.setAccessibilityLabel("Включить или выключить звук телевизора")
-        [label, slider, mute].forEach { addArrangedSubview($0) }
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        muteUnavailable.textColor = .secondaryLabelColor
+        [label, slider, mute, muteUnavailable].forEach { addArrangedSubview($0) }
     }
 
     required init?(coder: NSCoder) { fatalError("Programmatic view") }
@@ -46,5 +50,6 @@ final class TVVolumeView: NSStackView {
         mute.isHidden = state?.volume == nil || state?.muted == nil
         mute.isEnabled = enabled
         mute.title = state?.muted == true ? "Включить звук" : "Без звука"
+        muteUnavailable.isHidden = state?.muteUnavailable != true
     }
 }
