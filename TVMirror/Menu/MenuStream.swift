@@ -50,6 +50,7 @@ final class MenuStream {
     private(set) var phase: Phase = .idle
     private(set) var detail = ""
     private var cleanup: Task<Void, Never>?
+    let outputMute = OutputMute()
     var onChange: (() -> Void)?
     var onResult: ((String, String) -> Void)?
     var onTVObserved: ((TV) -> Void)?
@@ -75,6 +76,11 @@ final class MenuStream {
     private func show(_ phase: Phase, _ detail: String = "") {
         self.phase = phase
         self.detail = detail
+        switch phase {
+        case .playing: outputMute.setStreaming(true)
+        case .waiting where canReconnect, .stopping, .idle, .error: outputMute.setStreaming(false)
+        default: break // Keep mute during transient recovery; don't mute while initially connecting.
+        }
         onChange?()
     }
 

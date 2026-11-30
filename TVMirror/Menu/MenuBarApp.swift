@@ -17,6 +17,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var selectedIP: String? { defaults.string(forKey: "menu.tvIP") }
     private var extend: Bool { defaults.object(forKey: "menu.extend") as? Bool ?? true }
+    private var muteMac: Bool { defaults.object(forKey: "menu.muteMac") as? Bool ?? true }
 
     static func run() {
         let app = NSApplication.shared
@@ -33,6 +34,8 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stream.onChange = { [weak self] in self?.updateStatus() }
         stream.onResult = { [weak self] action, result in self?.record(action, result) }
         stream.onTVObserved = { [weak self] tv in self?.rememberName(tv) }
+        stream.outputMute.onResult = { [weak self] result in self?.record("Глушить звук Mac", result) }
+        stream.outputMute.prepare(enabled: muteMac)
         let shutdown = Shutdown { [weak self] code in
             Task {
                 await self?.finish()
@@ -87,6 +90,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             enabled: discoverTask == nil && !quitting)
         add(television, "Ввести IP…", #selector(enterIP), enabled: idle)
         menu.addItem(.separator())
+        add(menu, "Глушить звук Mac при трансляции", #selector(toggleMuteMac), checked: muteMac, enabled: !quitting)
         add(menu, "Открыть лог", #selector(openLog))
         add(menu, "Что-то не работает…", #selector(reportIssue), enabled: !quitting)
         add(menu, "Показать отчёты в Finder", #selector(showReports))
@@ -156,6 +160,13 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func reconnect() {
         record("Переподключить", "Запрошено пользователем")
         stream.reconnect()
+    }
+
+    @objc private func toggleMuteMac() {
+        let enabled = !muteMac
+        defaults.set(enabled, forKey: "menu.muteMac")
+        record("Глушить звук Mac", enabled ? "Включено" : "Выключено")
+        stream.outputMute.setEnabled(enabled)
     }
 
     @objc private func changeMode(_ sender: NSMenuItem) {
