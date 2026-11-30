@@ -49,6 +49,10 @@ enum OutputMutePolicy {
 
     enum Review: Equatable { case useSnapshot(Snapshot), forget, keep }
 
+    static func requiresManualUnmute(_ lease: Lease, current: Snapshot?) -> Bool {
+        current?.muted == true && review(lease, current: current) == .keep
+    }
+
     static func review(_ lease: Lease, current: Snapshot?) -> Review {
         guard let current else { return .keep }
         if current == lease.owned.last { return .useSnapshot(current) }

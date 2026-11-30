@@ -239,7 +239,9 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             televisions: choices, selectedIP: selectedIP, searching: discoverTask != nil,
                             canSearch: discoverTask == nil && !quitting, muteMac: muteMac,
                             audioStatus: audio.status.title,
-                            restoreTitle: audio.hasJournal ? (audio.status == .needsAttention ? "Вернуть звук Mac — Повторить" : "Вернуть звук Mac") : nil,
+                            restoreTitle: audio.hasJournal && audio.status != .manualUnmute
+                                ? (audio.status == .needsAttention ? "Вернуть звук Mac — Повторить" : "Вернуть звук Mac") : nil,
+                            showSoundSettings: audio.status == .manualUnmute,
                             tvAudio: stream.tvAudio.state, mediaKeys: wantsMediaKeys, mediaKeyHint: mediaKeyHint,
                             loginEnabled: loginEnabled, repairDock: repairDockAfterStop,
                             offerDockRestart: offerDockRestart, quitting: quitting)
@@ -262,7 +264,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menuVolume?.update(stream.tvAudio.state, enabled: !quitting)
         if let controlWindow, controlWindow.window.isVisible { controlWindow.update(controlState) }
         let audio = stream.outputMute.status
-        if presentation.observeAudioWarning(audio == .needsAttention || audio == .waitingForDevice) {
+        if presentation.observeAudioWarning(audio.warns) {
             presentControls("Предупреждение о звуке")
         }
     }
@@ -301,6 +303,9 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let title = state.restoreTitle {
             add(menu, title, #selector(restoreMacSound))
+        }
+        if state.showSoundSettings {
+            add(menu, "Открыть настройки звука", #selector(openSoundSettings))
         }
         if state.tvAudio != nil {
             let item = NSMenuItem()
@@ -438,9 +443,15 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func restoreMacSound() {
+        guard stream.outputMute.status != .manualUnmute else { return }
         record("Вернуть звук Mac", "Запрошена проверка и восстановление")
         stream.outputMute.restoreNow()
         updateStatus()
+    }
+
+    @objc func openSoundSettings() {
+        let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension")!
+        record("Настройки звука", NSWorkspace.shared.open(url) ? "Открыты" : "Ошибка открытия")
     }
 
     @objc func setTVVolume(_ sender: NSSlider) {

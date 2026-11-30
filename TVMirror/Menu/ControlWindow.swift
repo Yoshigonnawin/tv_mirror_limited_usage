@@ -19,6 +19,7 @@ struct MenuControls {
     let muteMac: Bool
     let audioStatus: String?
     let restoreTitle: String?
+    let showSoundSettings: Bool
     let tvAudio: TVAudio.State?
     let mediaKeys: Bool
     let mediaKeyHint: String?
@@ -46,6 +47,7 @@ final class ControlWindow: NSObject, NSWindowDelegate {
     private let enterIP: NSButton
     private let muteMac: NSButton
     private let restore: NSButton
+    private let soundSettings: NSButton
     private let tvVolume: TVVolumeView
     private let mediaKeys: NSButton
     private let mediaKeyHint = NSTextField(wrappingLabelWithString: "")
@@ -67,6 +69,7 @@ final class ControlWindow: NSObject, NSWindowDelegate {
         muteMac = NSButton(checkboxWithTitle: "Глушить звук Mac во время трансляции", target: target,
                            action: #selector(MenuBarApp.toggleMuteMac))
         restore = NSButton(title: "Вернуть звук Mac", target: target, action: #selector(MenuBarApp.restoreMacSound))
+        soundSettings = NSButton(title: "Открыть настройки звука", target: target, action: #selector(MenuBarApp.openSoundSettings))
         tvVolume = TVVolumeView(target: target)
         mediaKeys = NSButton(checkboxWithTitle: "Клавиши громкости Mac управляют ТВ", target: target,
                              action: #selector(MenuBarApp.toggleMediaKeys))
@@ -106,7 +109,7 @@ final class ControlWindow: NSObject, NSWindowDelegate {
             status, row([interactive, kino, stop, reconnect]),
             row([NSTextField(labelWithString: "Режим:"), mode]),
             row([NSTextField(labelWithString: "Телевизор:"), television, discover, enterIP]),
-            muteMac, audioStatus, restore, tvVolume, mediaKeys, mediaKeyHint,
+            muteMac, audioStatus, restore, soundSettings, tvVolume, mediaKeys, mediaKeyHint,
             row([log, report, reports]), row([login, repairDock, quit]), restartDock
         ])
         ready.orientation = .vertical
@@ -172,6 +175,7 @@ final class ControlWindow: NSObject, NSWindowDelegate {
         audioStatus.isHidden = state.audioStatus == nil
         restore.title = state.restoreTitle ?? "Вернуть звук Mac"
         restore.isHidden = state.restoreTitle == nil
+        soundSettings.isHidden = !state.showSoundSettings
         tvVolume.update(state.tvAudio, enabled: !state.quitting)
         mediaKeys.state = state.mediaKeys ? .on : .off
         mediaKeys.isEnabled = !state.quitting

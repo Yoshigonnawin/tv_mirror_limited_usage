@@ -152,3 +152,21 @@ driver.settle()
 precondition(driver.current.muted == false && driver.current.volumes[0] == 0.88)
 precondition(stored?.original == driver.current)
 print("Fake HAL: user changes volume while hardware mute remains → Stop restores only mute, preserving 88%")
+
+// Stop can be the first observation after a failed/late mute and user volume edit.
+// The same observation and review gates used during reconcile must retain the
+// journal, not offer an unsafe restore, and tell the user to unmute manually.
+let pendingMute = Policy.Lease(original: original, owned: [original, muted], direction: .mute)
+driver.current = .init(muted: true, volumes: [0: 0.71])
+observer = .init()
+precondition(observer.inspect(pendingMute, current: driver.read(), now: 30) == .needsReview)
+var needsReview = pendingMute
+needsReview.needsReview = true
+precondition(Policy.requiresManualUnmute(needsReview, current: driver.read()))
+precondition(Policy.restoration(needsReview, current: driver.read()) == .leaveAlone)
+precondition(Policy.review(needsReview, current: driver.read()) == .keep)
+driver.current.muted = false
+precondition(!Policy.requiresManualUnmute(needsReview, current: driver.read()))
+precondition(Policy.review(needsReview, current: driver.read()) == .keep, "unconfirmed mute may still be pending")
+precondition(!Policy.requiresManualUnmute(needsReview, current: muted), "exact confirmation is safe to review")
+print("Fake HAL: Stop sees unproven mute + changed volume → manual unmute guidance, no write or journal loss")

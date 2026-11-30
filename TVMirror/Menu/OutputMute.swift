@@ -28,12 +28,13 @@ final class OutputMute {
     private var waitingForDevice = false
     private var checkingWrite = false
     private var recoveryFailure = false
+    private var manualUnmute = false
     private(set) var status: Status = .idle
     var onChange: (() -> Void)?
     var onResult: ((String) -> Void)?
 
     enum Status: Equatable {
-        case idle, muted, settling, restored, waitingForDevice, needsAttention
+        case idle, muted, settling, restored, waitingForDevice, needsAttention, manualUnmute
 
         var title: String? {
             switch self {
@@ -43,8 +44,11 @@ final class OutputMute {
             case .restored: return "Звук Mac восстановлен"
             case .waitingForDevice: return "Звук Mac: ждём устройство"
             case .needsAttention: return "Проверьте звук Mac — восстановить не удалось"
+            case .manualUnmute: return "Снимите mute: Настройки → Звук"
             }
         }
+
+        var warns: Bool { self == .needsAttention || self == .waitingForDevice || self == .manualUnmute }
     }
 
     var hasJournal: Bool {
@@ -102,9 +106,11 @@ final class OutputMute {
         waitingForDevice = false
         checkingWrite = false
         recoveryFailure = false
+        manualUnmute = false
         guard openJournal() else { setStatus(.needsAttention); return }
         reconcile(wanted: wanted, review: review)
-        if recoveryFailure { setStatus(.needsAttention) }
+        if manualUnmute { setStatus(.manualUnmute) }
+        else if recoveryFailure { setStatus(.needsAttention) }
         else if checkingWrite { setStatus(.settling) }
         else if waitingForDevice { setStatus(.waitingForDevice) }
         else if appliedUID != nil { setStatus(.muted) }
@@ -177,6 +183,15 @@ final class OutputMute {
             if missing.remove(uid) != nil { device.note("output available; checking journal") }
             let snapshot = device.snapshot(elements: Set(lease.original.volumes.keys))
             if lease.needsReview == true {
+                if Policy.requiresManualUnmute(lease, current: snapshot) {
+                    manualUnmute = true
+                    continue
+                }
+                if lease.owned.count == 1, Policy.review(lease, current: snapshot) == .forget {
+                    device.note("manual sound recovery observed; dropping confirmed-write journal")
+                    forget(uid)
+                    continue
+                }
                 switch review ? Policy.review(lease, current: snapshot) : .keep {
                 case .useSnapshot(let reviewed):
                     // Retain the pending pair on disk until the write-ahead transaction succeeds.
@@ -202,7 +217,7 @@ final class OutputMute {
                         device.note("external mute/volume change during write; no automatic re-mute")
                     }
                     device.note("write not confirmed; retaining journal for review")
-                    flagForReview(uid, lease: lease)
+                    flagForReview(uid, lease: lease, current: snapshot)
                     continue
                 case .confirmed:
                     guard let snapshot else { continue }
@@ -218,7 +233,7 @@ final class OutputMute {
                         let elements = Set(lease.original.volumes.keys)
                         guard let remaining = Policy.silence(snapshot, canMute: device.canMute,
                                                              writableVolumes: device.writableVolumes(elements)) else {
-                            flagForReview(uid, lease: lease)
+                            flagForReview(uid, lease: lease, current: snapshot)
                             continue
                         }
                         acquireMute(uid, device: device, changes: remaining, current: snapshot, original: lease.original)
@@ -251,7 +266,7 @@ final class OutputMute {
                     switch Policy.departure(lease, current: snapshot) {
                     case .uncertainSilence:
                         device.note("output still silent without exact ownership; retaining journal for review")
-                        flagForReview(uid, lease: lease)
+                        flagForReview(uid, lease: lease, current: snapshot)
                         continue
                     case .userAudible:
                         device.note("output already audible; no restore write")
@@ -317,10 +332,11 @@ final class OutputMute {
         _ = persist()
     }
 
-    private func flagForReview(_ uid: String, lease: Policy.Lease) {
+    private func flagForReview(_ uid: String, lease: Policy.Lease, current: Policy.Snapshot?) {
         var flagged = lease
         flagged.needsReview = true
         journal.devices[uid] = flagged
+        if Policy.requiresManualUnmute(flagged, current: current) { manualUnmute = true }
         dirty = true
         untouched.insert(uid)
         confirmedHardwareMutes.remove(uid)
