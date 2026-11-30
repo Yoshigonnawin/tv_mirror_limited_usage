@@ -354,13 +354,17 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard !Task.isCancelled else { return }
             tvs = found
             for tv in found { rememberName(tv) }
-            updateStatus()
             if blocked {
                 record("Обновить список", "Ошибка: нет доступа к локальной сети")
                 notice("Нет доступа к локальной сети", "Разрешите TVMirror Menu доступ в настройках macOS и повторите поиск.")
             } else {
                 record("Обновить список", "Найдено: \(found.count)")
+                if let ip = TVSelection.automaticIP(selectedIP: selectedIP, foundIPs: found.map(\.ip)) {
+                    saveTV(ip, action: "Выбор ТВ", outcome: "Единственный найденный телевизор выбран автоматически")
+                    return
+                }
             }
+            updateStatus()
         }
         updateStatus()
     }
