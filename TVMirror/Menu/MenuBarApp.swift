@@ -66,7 +66,8 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         let idle = stream.session == nil && !quitting
         add(menu, "▶ Интерактив", #selector(interactive), enabled: idle)
-        add(menu, "▶ Кино", #selector(kino), enabled: idle)
+        let cinema = add(menu, "▶ Кино — для фильмов, ≈ 4 с", #selector(kino), enabled: idle)
+        cinema.toolTip = "Без провалов звука из-за догона; задержка по замеру на UE43M5550."
         add(menu, "■ Стоп", #selector(stop), enabled: !idle && stream.phase != .stopping && !quitting)
         if stream.canReconnect { add(menu, "Переподключить", #selector(reconnect), enabled: !quitting) }
 
