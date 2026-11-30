@@ -198,8 +198,13 @@ enum Headless {
                 }
                 activeTV = tv
                 let path = server.authorize(host: tv.ip)
-                guard await playWithRetry(tv, url: "http://\(me):\(server.port)\(path)") else {
-                    if !Task.isCancelled { shutdown.request(1) }
+                do {
+                    try await DLNA.playWithRetry(tv, url: "http://\(me):\(server.port)\(path)")
+                } catch {
+                    if !Task.isCancelled {
+                        log("DLNA: \(error.localizedDescription) Stopping capture.")
+                        shutdown.request(1)
+                    }
                     return
                 }
                 guard !Task.isCancelled else { return }
@@ -226,30 +231,6 @@ enum Headless {
             log(s)
         }
         stat.resume()
-    }
-
-    private static func playWithRetry(_ tv: TV, url: String) async -> Bool {
-        for attempt in 1...3 {
-            do {
-                try await DLNA.play(tv, url: url)
-                return true
-            } catch {
-                guard !Task.isCancelled else { return false }
-                log("DLNA Play attempt \(attempt)/3 failed: \(error.localizedDescription)")
-                if attempt < 3 {
-                    do { try await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000) } catch { return false }
-                }
-                // A lost SOAP response doesn't prove Play failed. Never send a retry's Stop
-                // if the renderer confirms it is already playing this exact stream.
-                if await DLNA.isPlaying(tv, uri: url) {
-                    log("DLNA: playback of this session was confirmed after a SOAP error")
-                    return true
-                }
-                guard !Task.isCancelled else { return false }
-            }
-        }
-        log("DLNA: 3 SOAP attempts failed and playback of this session could not be confirmed. Stopping capture.")
-        return false
     }
 }
 

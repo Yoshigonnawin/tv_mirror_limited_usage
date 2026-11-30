@@ -142,11 +142,7 @@ final class MenuStream {
                 let path = s.server.authorize(host: tv.ip)
                 let uri = "http://\(address):\(s.server.port)\(path)"
                 s.uri = uri
-                do {
-                    try await DLNA.play(tv, url: uri)
-                } catch {
-                    guard !Task.isCancelled, await DLNA.isPlaying(tv, uri: uri) else { throw error }
-                }
+                try await DLNA.playWithRetry(tv, url: uri)
                 try Task.checkCancellation()
                 let monitor = DLNALatency(tv: tv, engine: s.engine, server: s.server, catchUp: preset.catchUp,
                                           target: preset.target, catchRate: ViewingPreset.catchRate)

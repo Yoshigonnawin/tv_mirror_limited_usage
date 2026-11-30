@@ -229,6 +229,29 @@ enum DLNA {
         log("DLNA: the TV accepted Play for \(url)")
     }
 
+    /// Initial Play (not automatic recovery): a lost response is not proof
+    /// that the renderer failed to start the requested URI.
+    static func playWithRetry(_ tv: TV, url: String) async throws {
+        for attempt in 1...3 {
+            do {
+                try await play(tv, url: url)
+                return
+            } catch {
+                try Task.checkCancellation()
+                log("DLNA Play attempt \(attempt)/3 failed: \(error.localizedDescription)")
+                if attempt < 3 { try await Task.sleep(for: .seconds(attempt)) }
+                let playing = await isPlaying(tv, uri: url)
+                try Task.checkCancellation()
+                if playing {
+                    log("DLNA: playback of this session was confirmed after a SOAP error")
+                    return
+                }
+            }
+        }
+        throw SoapError(text: tr("Three SOAP attempts failed and playback could not be confirmed.",
+                                  "Три попытки Play завершились ошибкой; воспроизведение не подтверждено."))
+    }
+
     static func stop(_ tv: TV) async {
         guard let c = tv.controlURL else { return }
         do {
