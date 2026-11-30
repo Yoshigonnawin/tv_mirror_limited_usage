@@ -481,8 +481,8 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
               stream.tvAudio.state?.volume != nil else { return false }
         if event.pressed {
             switch event.key {
-            case .up: stream.tvAudio.step(2)
-            case .down: stream.tvAudio.step(-2)
+            case .up: stream.tvAudio.step(.up)
+            case .down: stream.tvAudio.step(.down)
             case .mute:
                 if !event.repeated { stream.tvAudio.toggleMute() }
             }
