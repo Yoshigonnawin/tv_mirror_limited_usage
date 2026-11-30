@@ -31,6 +31,8 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var extend: Bool { defaults.object(forKey: "menu.extend") as? Bool ?? true }
     private var muteMac: Bool { defaults.object(forKey: "menu.muteMac") as? Bool ?? true }
     private var wantsMediaKeys: Bool { defaults.bool(forKey: "menu.tvMediaKeys") }
+    private var repairDockAfterStop: Bool { defaults.object(forKey: "menu.repairDockAfterStop") as? Bool ?? true }
+    static let repairDockTitle = "Чинить Dock после остановки"
 
     private static let reopenRequest = Notification.Name("local.tvmirror.menu.show-controls")
 
@@ -76,6 +78,24 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stream.onChange = { [weak self] in self?.updateStatus() }
         stream.onResult = { [weak self] action, result in self?.record(action, result) }
         stream.onTVObserved = { [weak self] tv in self?.rememberName(tv) }
+        stream.prepareDisplayRemoval = { [weak self] id, userStopped in
+            guard let self else { return nil }
+            let repair: (@MainActor () async -> Void)?
+            if userStopped && !self.quitting {
+                if self.repairDockAfterStop {
+                    repair = DockRepair.prepare(virtual: id, allowed: { [weak self] in
+                        self?.quitting == false && self?.repairDockAfterStop == true
+                    }, report: { [weak self] result in self?.record("Dock", result) })
+                } else {
+                    self.record("Dock", "Пропуск: восстановление отключено")
+                    repair = nil
+                }
+            } else {
+                repair = nil
+            }
+            self.moveControlsOffDisplay(id)
+            return repair
+        }
         stream.outputMute.onResult = { [weak self] result in self?.record("Глушить звук Mac", result) }
         stream.outputMute.onChange = { [weak self] in self?.updateStatus() }
         stream.tvAudio.onChange = { [weak self] in self?.updateStatus() }
@@ -120,6 +140,22 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
         log("display: topology changed; screens=\(NSScreen.screens.count), main=\(CGMainDisplayID()), app policy=\(NSApp.activationPolicy().rawValue)")
+    }
+
+    private func moveControlsOffDisplay(_ id: CGDirectDisplayID) {
+        func displayID(_ screen: NSScreen?) -> CGDirectDisplayID? {
+            (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        }
+        let others = NSScreen.screens.filter { displayID($0).map { $0 != id } == true }
+        guard let target = others.first(where: { displayID($0).map { CGDisplayIsBuiltin($0) != 0 } == true })
+                ?? others.first else { return }
+        let windows = [controlWindow?.window, NSApp.modalWindow].compactMap { $0 }
+        for window in windows where window.isVisible && displayID(window.screen) == id {
+            let area = target.visibleFrame
+            var frame = window.frame
+            frame.origin = NSPoint(x: area.midX - frame.width / 2, y: area.midY - frame.height / 2)
+            window.setFrameOrigin(window.constrainFrameRect(frame, to: target).origin)
+        }
     }
 
     @objc private nonisolated func receivedReopen(_ notification: Notification) {
@@ -202,7 +238,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             audioStatus: audio.status.title,
                             restoreTitle: audio.hasJournal ? (audio.status == .needsAttention ? "Вернуть звук Mac — Повторить" : "Вернуть звук Mac") : nil,
                             tvAudio: stream.tvAudio.state, mediaKeys: wantsMediaKeys, mediaKeyHint: mediaKeyHint,
-                            loginEnabled: loginEnabled, quitting: quitting)
+                            loginEnabled: loginEnabled, repairDock: repairDockAfterStop, quitting: quitting)
     }
 
     private func updateStatus() {
@@ -287,6 +323,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(menu, "Открыть лог", #selector(openLog))
         add(menu, "Что-то не работает…", #selector(reportIssue), enabled: !state.quitting)
         add(menu, "Показать отчёты в Finder", #selector(showReports))
+        add(menu, Self.repairDockTitle, #selector(toggleDockRepair), checked: state.repairDock, enabled: !state.quitting)
         add(menu, "Запускать при входе", #selector(toggleLogin), checked: state.loginEnabled)
         add(menu, "Выйти", #selector(quit), enabled: !state.quitting)
     }
@@ -347,7 +384,15 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func stop() {
         guard stream.session != nil, stream.phase != .stopping, !quitting else { return }
         record("Стоп", "Запрошена остановка")
-        stream.stop()
+        stream.stop(repairDock: true)
+    }
+
+    @objc func toggleDockRepair() {
+        guard !quitting else { return }
+        let enabled = !repairDockAfterStop
+        defaults.set(enabled, forKey: "menu.repairDockAfterStop")
+        record("Dock", enabled ? "Восстановление после Стоп включено" : "Восстановление после Стоп выключено")
+        updateStatus()
     }
 
     @objc func reconnect() {

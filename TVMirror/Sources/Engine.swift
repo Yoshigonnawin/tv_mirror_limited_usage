@@ -41,6 +41,8 @@ final class Engine {
     private(set) var width = 0
     private(set) var height = 0
     var onStopped: ((String) -> Void)?
+    // Called on the main actor after capture stops, while the display still exists.
+    var onVirtualDisplayWillClose: (@MainActor (CGDirectDisplayID) -> Void)?
 
     private var capture: ScreenCapture?
     private var virtualDisplay: VirtualDisplay?
@@ -248,7 +250,10 @@ final class Engine {
             stopEncoding()
             await capture?.stop()
             capture = nil
-            virtualDisplay?.close()
+            if let virtualDisplay {
+                onVirtualDisplayWillClose?(virtualDisplay.displayID)
+                virtualDisplay.close()
+            }
             virtualDisplay = nil
             stopTask = nil
             log("streaming stopped")

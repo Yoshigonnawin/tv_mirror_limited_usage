@@ -35,6 +35,8 @@ final class MenuStream {
         var startup: Task<Void, Never>?
         var recovery: Task<Void, Never>?
         var reconnect = ReconnectPolicy()
+        var repairDock = false
+        var afterDisplayRemoval: (@MainActor () async -> Void)?
 
         init(preset: ViewingPreset, extend: Bool, ip: String) {
             self.preset = preset
@@ -55,6 +57,7 @@ final class MenuStream {
     var onChange: (() -> Void)?
     var onResult: ((String, String) -> Void)?
     var onTVObserved: ((TV) -> Void)?
+    var prepareDisplayRemoval: ((CGDirectDisplayID, Bool) -> (@MainActor () async -> Void)?)?
     var canReconnect: Bool {
         guard let session, phase == .waiting, case .manual = session.reconnect.state else { return false }
         return true
@@ -98,6 +101,10 @@ final class MenuStream {
         s.engine.onStopped = { [weak self, weak s] reason in
             guard let self, let s, self.session === s else { return }
             self.end(error: reason, action: s.preset.title)
+        }
+        s.engine.onVirtualDisplayWillClose = { [weak self, weak s] id in
+            guard let self, let s, self.session === s else { return }
+            s.afterDisplayRemoval = self.prepareDisplayRemoval?(id, s.repairDock)
         }
         s.server.onEvent = { [weak self, weak s] _, host in
             MainActor.assumeIsolated {
@@ -265,8 +272,9 @@ final class MenuStream {
         }
     }
 
-    private func end(error: String? = nil, action: String = "Стоп") {
+    private func end(error: String? = nil, action: String = "Стоп", repairDock: Bool = false) {
         guard cleanup == nil, let s = session else { return }
+        s.repairDock = repairDock
         show(.stopping)
         outputMute.endSession()
         let rendererStopped = s.reconnect.state == .manual(.otherSource)
@@ -278,12 +286,15 @@ final class MenuStream {
             await s.recovery?.value
             await s.monitor?.stop()
             await s.engine.stopAndWait()
+            await s.afterDisplayRemoval?()
+            s.afterDisplayRemoval = nil
             // Check the renderer before sending Stop; the remote can still race this request.
             if !rendererStopped, let tv = s.tv, let uri = s.uri, await DLNA.currentURI(tv) == uri {
                 await DLNA.stop(tv)
             }
             s.server.onEvent = nil
             s.engine.onStopped = nil
+            s.engine.onVirtualDisplayWillClose = nil
             session = nil
             SessionLock.release()
             cleanup = nil
@@ -297,7 +308,7 @@ final class MenuStream {
         }
     }
 
-    func stop() { end() }
+    func stop(repairDock: Bool = false) { end(repairDock: repairDock) }
 
     func stopAndWait() async {
         stop()

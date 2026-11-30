@@ -23,6 +23,7 @@ struct MenuControls {
     let mediaKeys: Bool
     let mediaKeyHint: String?
     let loginEnabled: Bool
+    let repairDock: Bool
     let quitting: Bool
 }
 
@@ -49,6 +50,7 @@ final class ControlWindow: NSObject, NSWindowDelegate {
     private let mediaKeyHint = NSTextField(wrappingLabelWithString: "")
     private let report: NSButton
     private let login: NSButton
+    private let repairDock: NSButton
     private let quit: NSButton
     private var televisions: [MenuControls.TVChoice] = []
 
@@ -68,6 +70,9 @@ final class ControlWindow: NSObject, NSWindowDelegate {
                              action: #selector(MenuBarApp.toggleMediaKeys))
         report = NSButton(title: "Что-то не работает…", target: target, action: #selector(MenuBarApp.reportIssue))
         login = NSButton(checkboxWithTitle: "Запускать при входе", target: target, action: #selector(MenuBarApp.toggleLogin))
+        repairDock = NSButton(checkboxWithTitle: MenuBarApp.repairDockTitle, target: target,
+                              action: #selector(MenuBarApp.toggleDockRepair))
+        repairDock.toolTip = "После Стоп перезапускает Dock только если он был на виртуальном экране и не вернулся."
         quit = NSButton(title: "Выйти", target: target, action: #selector(MenuBarApp.quit))
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 445),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -99,7 +104,7 @@ final class ControlWindow: NSObject, NSWindowDelegate {
             row([NSTextField(labelWithString: "Режим:"), mode]),
             row([NSTextField(labelWithString: "Телевизор:"), television, discover, enterIP]),
             muteMac, audioStatus, restore, tvVolume, mediaKeys, mediaKeyHint,
-            row([log, report, reports]), row([login, quit])
+            row([log, report, reports]), row([login, repairDock, quit])
         ])
         ready.orientation = .vertical
         ready.alignment = .leading
@@ -172,6 +177,8 @@ final class ControlWindow: NSObject, NSWindowDelegate {
         report.isEnabled = !state.quitting
         login.state = state.loginEnabled ? .on : .off
         login.isEnabled = !state.quitting
+        repairDock.state = state.repairDock ? .on : .off
+        repairDock.isEnabled = !state.quitting
         quit.isEnabled = !state.quitting
     }
 
