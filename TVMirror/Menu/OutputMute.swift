@@ -5,14 +5,11 @@ import Foundation
 /// This is local playback control, not muting/filtering the ScreenCaptureKit stream.
 @MainActor
 final class OutputMute {
-    private struct Journal: Codable {
-        var version = 1
-        var devices: [String: OutputMutePolicy.Snapshot] = [:]
-    }
+    private typealias Policy = OutputMutePolicy
 
     private let directory = LockFiles.home.appendingPathComponent("Library/Application Support/TVMirror/Audio", isDirectory: true)
     private var journalURL: URL { directory.appendingPathComponent("mute-state.json") }
-    private var journal = Journal()
+    private var journal = Policy.Journal()
     private var ticket: Int32?
     private var dirty = false
     private var task: Task<Void, Never>?
@@ -73,10 +70,9 @@ final class OutputMute {
             }
             do {
                 let data = try Data(contentsOf: journalURL)
-                journal = try JSONDecoder().decode(Journal.self, from: data)
-                guard journal.version == 1 else { throw Failure("Неизвестная версия записи состояния звука.") }
+                journal = try JSONDecoder().decode(Policy.Journal.self, from: data)
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-                journal = Journal()
+                journal = Policy.Journal()
             }
             ticket = fd
             keep = true // Held for this instance's lifetime, including idle crash recovery.
@@ -90,18 +86,19 @@ final class OutputMute {
     private func reconcile(wanted: Bool) {
         let output = wanted ? HAL.defaultOutput() : nil
         if appliedUID != output?.uid { appliedUID = nil }
-        for (uid, original) in journal.devices {
+        for (uid, lease) in journal.devices {
             guard let device = HAL.resolve(uid) else { continue } // Device may be unplugged; keep the journal.
-            let decision = OutputMutePolicy.restoration(original: original, current: device.snapshot())
+            let snapshot = device.snapshot(elements: Set(lease.original.volumes.keys))
+            let decision = Policy.restoration(lease, current: snapshot)
             switch decision {
             case .retryWhenReadable:
                 continue
             case .leaveAlone:
                 if wanted { untouched.insert(uid) }
                 if appliedUID == uid { appliedUID = nil }
-            case .restoreMute:
+            case .restore(let changes):
                 if appliedUID == uid { continue }
-                guard device.setMute(false) else {
+                guard let snapshot, apply(changes, to: device, startingAt: snapshot, original: lease.original) else {
                     warn("Не удалось восстановить звук устройства вывода.")
                     continue
                 }
@@ -111,35 +108,57 @@ final class OutputMute {
             dirty = true
         }
         guard persist(), let output, !untouched.contains(output.uid), journal.devices[output.uid] == nil else { return }
-        guard let original = output.snapshot(), output.canMute else {
-            warn("Устройство вывода не предоставляет доступный mute и снимок громкости.")
+        let canMute = output.canMute
+        guard let elements = output.volumeElements(forMute: canMute),
+              let original = output.snapshot(elements: elements),
+              let changes = Policy.silence(original, canMute: canMute, writableVolumes: output.writableVolumes(elements))
+        else {
+            warn("Не удалось прочитать или изменить управление звуком этого устройства.")
             return
         }
-        if original.muted {
-            untouched.insert(output.uid) // Never claim (or reapply) somebody else's mute.
+        guard !changes.isEmpty else {
+            untouched.insert(output.uid) // Never claim somebody else's mute or zero level.
             return
         }
-        journal.devices[output.uid] = original
-        dirty = true
-        guard persist() else {
-            journal.devices.removeValue(forKey: output.uid)
-            return
-        }
-        // Do not act on an old snapshot if macOS switched outputs or the user changed a setting.
-        guard HAL.defaultOutput()?.uid == output.uid, output.snapshot() == original else {
-            journal.devices.removeValue(forKey: output.uid)
-            dirty = true
-            _ = persist()
-            return
-        }
-        guard output.setMute(true) else {
+        guard apply(changes, to: output, startingAt: original, original: original, requireDefault: true) else {
             warn("Не удалось заглушить устройство вывода.")
             untouched.insert(output.uid)
             return // Reconcile the saved snapshot on the next tick, even after a partially successful driver call.
         }
         appliedUID = output.uid
+        _ = persist()
         latestWarning = nil
         onResult?("Звук на Mac заглушён")
+    }
+
+    private func apply(_ changes: [Policy.Change], to device: HAL.Device, startingAt snapshot: Policy.Snapshot,
+                       original: Policy.Snapshot, requireDefault: Bool = false) -> Bool {
+        let elements = Set(original.volumes.keys)
+        var current = snapshot
+        for change in changes {
+            let next = change.applying(to: current)
+            let previous = journal.devices[device.uid]
+            journal.devices[device.uid] = .init(original: original, owned: [current, next])
+            dirty = true
+            // Persist before every physical write (including multi-channel zeroing/restoration).
+            guard persist() else {
+                journal.devices[device.uid] = previous
+                return false
+            }
+            guard (!requireDefault || HAL.defaultOutput()?.uid == device.uid),
+                  device.snapshot(elements: elements) == current else {
+                journal.devices[device.uid] = previous
+                dirty = true
+                _ = persist()
+                return false
+            }
+            guard device.write(change),
+                  device.confirm(from: current, to: next, elements: elements) else { return false }
+            current = next
+            journal.devices[device.uid] = .init(original: original, owned: [current])
+            dirty = true
+        }
+        return true
     }
 
     @discardableResult
@@ -172,41 +191,93 @@ private enum HAL {
         let uid: String
 
         var canMute: Bool {
-            var address = HAL.output(kAudioDevicePropertyMute)
+            isWritable(HAL.output(kAudioDevicePropertyMute))
+        }
+
+        func writableVolumes(_ elements: Set<UInt32>) -> Set<UInt32> {
+            elements.filter { isWritable(HAL.output(kAudioDevicePropertyVolumeScalar, $0)) }
+        }
+
+        private func isWritable(_ address: AudioObjectPropertyAddress) -> Bool {
+            var address = address
             var settable = DarwinBoolean(false)
             return AudioObjectIsPropertySettable(id, &address, &settable) == noErr && settable.boolValue
         }
 
-        func snapshot() -> OutputMutePolicy.Snapshot? {
-            guard HAL.uid(id) == uid,
-                  let mute: UInt32 = HAL.read(id, HAL.output(kAudioDevicePropertyMute), initial: 0), mute <= 1
-            else { return nil }
-            // Record the main volume plus the preferred stereo pair when exposed by the driver.
-            var elements: Set<UInt32> = [kAudioObjectPropertyElementMain, 1, 2]
-            var stereo = [UInt32](repeating: 0, count: 2)
-            var size = UInt32(stereo.count * MemoryLayout<UInt32>.size)
-            var address = HAL.output(kAudioDevicePropertyPreferredChannelsForStereo)
-            let status = stereo.withUnsafeMutableBytes {
-                AudioObjectGetPropertyData(id, &address, 0, nil, &size, $0.baseAddress!)
+        func volumeElements(forMute: Bool) -> Set<UInt32>? {
+            let main = kAudioObjectPropertyElementMain
+            var master = HAL.output(kAudioDevicePropertyVolumeScalar, main)
+            let hasMaster = AudioObjectHasProperty(id, &master)
+            // For volume fallback choose the master if present, rather than also
+            // writing any linked channel controls. Without a master, cover every channel.
+            if !forMute && hasMaster && isWritable(master) { return [main] }
+            guard let channels = channelCount() else { return forMute && hasMaster ? [main] : nil }
+            let elements = Set(1...channels)
+            if !forMute { return elements }
+            let observed = (hasMaster ? elements.union([main]) : elements).filter {
+                var address = HAL.output(kAudioDevicePropertyVolumeScalar, $0)
+                return AudioObjectHasProperty(id, &address)
             }
-            if status == noErr { elements.formUnion(stereo) }
-            var volumes: [UInt32: Float] = [:]
-            for element in elements {
-                var volume = HAL.output(kAudioDevicePropertyVolumeScalar, element)
-                if AudioObjectHasProperty(id, &volume) {
-                    guard let level = HAL.read(id, volume, initial: Float32(0)), (0...1).contains(level) else { return nil }
-                    volumes[element] = level
-                }
-            }
-            guard !volumes.isEmpty, HAL.uid(id) == uid else { return nil }
-            return .init(muted: mute == 1, volumes: volumes)
+            return observed.isEmpty ? nil : observed
         }
 
-        func setMute(_ muted: Bool) -> Bool {
-            guard HAL.uid(id) == uid else { return false }
+        private func channelCount() -> UInt32? {
+            var address = HAL.output(kAudioDevicePropertyStreamConfiguration)
+            var size: UInt32 = 0
+            guard let offset = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers),
+                  AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr,
+                  Int(size) >= offset, size <= 64 * 1024 else { return nil }
+            let storage = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+            defer { storage.deallocate() }
+            guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, storage) == noErr,
+                  Int(size) >= offset else { return nil }
+            let list = storage.assumingMemoryBound(to: AudioBufferList.self)
+            guard Int(list.pointee.mNumberBuffers) <= (Int(size) - offset) / MemoryLayout<AudioBuffer>.stride else { return nil }
+            let count = UnsafeMutableAudioBufferListPointer(list).reduce(0) { $0 + Int($1.mNumberChannels) }
+            return (1...128).contains(count) ? UInt32(count) : nil
+        }
+
+        func snapshot(elements: Set<UInt32>) -> OutputMutePolicy.Snapshot? {
+            guard HAL.uid(id) == uid else { return nil }
             var address = HAL.output(kAudioDevicePropertyMute)
-            var value: UInt32 = muted ? 1 : 0
-            return AudioObjectSetPropertyData(id, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value) == noErr
+            let muted: Bool?
+            if AudioObjectHasProperty(id, &address) {
+                guard let value: UInt32 = HAL.read(id, address, initial: 0), value <= 1 else { return nil }
+                muted = value == 1
+            } else {
+                muted = nil
+            }
+            var volumes: [UInt32: Float] = [:]
+            for element in elements {
+                let volume = HAL.output(kAudioDevicePropertyVolumeScalar, element)
+                guard let level = HAL.read(id, volume, initial: Float32(0)), (0...1).contains(level) else { return nil }
+                volumes[element] = level
+            }
+            guard !volumes.isEmpty, HAL.uid(id) == uid else { return nil }
+            return .init(muted: muted, volumes: volumes)
+        }
+
+        func confirm(from previous: OutputMutePolicy.Snapshot, to expected: OutputMutePolicy.Snapshot,
+                     elements: Set<UInt32>) -> Bool {
+            // HAL writes can settle asynchronously. Never accept a new, different
+            // state as our own; allow only a short delay while it still reads the old value.
+            for _ in 0..<3 {
+                let current = snapshot(elements: elements)
+                if current == expected { return true }
+                guard current == previous else { return false }
+                usleep(5_000)
+            }
+            return snapshot(elements: elements) == expected
+        }
+
+        func write(_ change: OutputMutePolicy.Change) -> Bool {
+            guard HAL.uid(id) == uid else { return false }
+            switch change {
+            case .mute(let muted):
+                return HAL.write(id, HAL.output(kAudioDevicePropertyMute), value: UInt32(muted ? 1 : 0))
+            case .volume(let element, let volume):
+                return HAL.write(id, HAL.output(kAudioDevicePropertyVolumeScalar, element), value: volume)
+            }
         }
     }
 
@@ -256,5 +327,13 @@ private enum HAL {
             AudioObjectGetPropertyData(id, &address, 0, nil, &bytes, $0.baseAddress!)
         }
         return code == noErr && bytes == UInt32(MemoryLayout<T>.size) ? value : nil
+    }
+
+    private static func write<T>(_ id: AudioObjectID, _ address: AudioObjectPropertyAddress, value: T) -> Bool {
+        var address = address
+        var value = value
+        return withUnsafeBytes(of: &value) {
+            AudioObjectSetPropertyData(id, &address, 0, nil, UInt32($0.count), $0.baseAddress!) == noErr
+        }
     }
 }

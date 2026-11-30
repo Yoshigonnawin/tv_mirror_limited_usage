@@ -90,7 +90,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             enabled: discoverTask == nil && !quitting)
         add(television, "Ввести IP…", #selector(enterIP), enabled: idle)
         menu.addItem(.separator())
-        add(menu, "Глушить звук Mac при трансляции", #selector(toggleMuteMac), checked: muteMac, enabled: !quitting)
+        add(menu, "Глушить звук Mac во время трансляции", #selector(toggleMuteMac), checked: muteMac, enabled: !quitting)
         add(menu, "Открыть лог", #selector(openLog))
         add(menu, "Что-то не работает…", #selector(reportIssue), enabled: !quitting)
         add(menu, "Показать отчёты в Finder", #selector(showReports))
@@ -292,7 +292,8 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let state = IssueReport.State(status: stream.status, preset: s?.preset.rawValue,
                                       mode: (s?.extend ?? extend) ? "extend" : "mirror",
                                       tvModel: tv?.model, latencySeconds: s?.monitor?.latency,
-                                      fps: stats?.fps, bitrateKbps: stats?.kbps, errors: recentErrors)
+                                      fps: stats?.fps, bitrateKbps: stats?.kbps,
+                                      muteMacDuringStreaming: muteMac, errors: recentErrors)
         return IssueReport(time: Date(), build: .init(version: version, commit: revision),
                            issue: issue, comment: comment, state: state, actions: recentActions,
                            logTail: Log.shared.lines, identifiers: Array(deviceNames))

@@ -14,6 +14,7 @@ struct IssueReport: Encodable {
         let latencySeconds: Double?
         let fps: Double?
         let bitrateKbps: Double?
+        let muteMacDuringStreaming: Bool
         let errors: [String]
     }
 
@@ -42,7 +43,8 @@ struct IssueReport: Encodable {
         self.comment = clean(comment)
         self.state = State(status: clean(state.status), preset: state.preset.map(clean), mode: clean(state.mode),
                            tvModel: Self.safeModel(state.tvModel), latencySeconds: number(state.latencySeconds),
-                           fps: number(state.fps), bitrateKbps: number(state.bitrateKbps),
+                            fps: number(state.fps), bitrateKbps: number(state.bitrateKbps),
+                            muteMacDuringStreaming: state.muteMacDuringStreaming,
                            errors: state.errors.suffix(12).map(clean))
         self.actions = actions.suffix(40).map { Action(time: $0.time, action: clean($0.action), result: clean($0.result)) }
         self.logTail = logTail.suffix(300).map(clean)
@@ -73,6 +75,7 @@ struct IssueReport: Encodable {
             "Состояние: \(state.status)",
             "Пресет: \(state.preset ?? "—"), режим: \(state.mode), модель ТВ: \(state.tvModel ?? "—")",
             "Задержка: \(decimal(state.latencySeconds)) с; FPS: \(decimal(state.fps)); битрейт: \(decimal(state.bitrateKbps)) кбит/с",
+            "Глушить звук Mac во время трансляции: \(state.muteMacDuringStreaming ? "да" : "нет")",
             "", "Последние ошибки:"
         ]
         lines += state.errors
