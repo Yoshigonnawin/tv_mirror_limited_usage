@@ -14,7 +14,7 @@ if args.contains("--help") || args.contains("-h") {
       TVMirror --discover
       TVMirror --check-stream-lock [hold-seconds]
       TVMirror --headless --tv <private IPv4> [--extend] [--height 1080] [--fps 60]
-               [--pad-kbps 8000] [--catchup --target 0.8 --catch-rate 0.85]
+               [--pad-kbps 8000] [--catchup --target 1.0 --catch-rate 0.85]
       TVMirror --headless --test-pattern [--port 8090] [--no-audio] [--duration 20]
 
     --extend creates a second display; without it TVMirror mirrors the Mac screen.

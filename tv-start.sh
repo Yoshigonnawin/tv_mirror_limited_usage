@@ -7,12 +7,12 @@ usage() {
 }
 
 [[ $# -le 2 ]] || usage
-preset="${1-kino}"
+preset="${1-interactive}"
 mode="${2-extend}"
 args=(--headless --height 1080 --fps 60 --pad-kbps 8000)
 case "$preset" in
   kino) args+=(--target 1.5) ;;
-  interactive) args+=(--catchup --target 0.8 --catch-rate 0.85) ;;
+  interactive) args+=(--catchup --target 1.0 --catch-rate 0.85) ;;
   *) usage ;;
 esac
 case "$mode" in

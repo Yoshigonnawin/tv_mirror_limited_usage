@@ -65,8 +65,8 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusLine = status
         menu.addItem(.separator())
         let idle = stream.session == nil && !quitting
-        add(menu, "▶ Кино", #selector(kino), enabled: idle)
         add(menu, "▶ Интерактив", #selector(interactive), enabled: idle)
+        add(menu, "▶ Кино", #selector(kino), enabled: idle)
         add(menu, "■ Стоп", #selector(stop), enabled: !idle && stream.phase != .stopping && !quitting)
         if stream.canReconnect { add(menu, "Переподключить", #selector(reconnect), enabled: !quitting) }
 

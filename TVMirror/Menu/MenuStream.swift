@@ -6,7 +6,7 @@ enum ViewingPreset: String {
     case kino, interactive
 
     var title: String { self == .kino ? "Кино" : "Интерактив" }
-    var target: Double { self == .kino ? 1.5 : 0.8 }
+    var target: Double { self == .kino ? 1.5 : 1.0 }
     var catchUp: Bool { self == .interactive }
     static let catchRate = 0.85
     static let padKbps = 8000
