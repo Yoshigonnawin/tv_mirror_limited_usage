@@ -1,12 +1,19 @@
+import Foundation
+
 typealias Policy = OutputMutePolicy
 
 final class DelayedHAL {
     var current = Policy.Snapshot(muted: false, volumes: [0: 0.4])
     var scheduled: Policy.Snapshot?
     var writes: [Policy.Change] = []
+    var discardNextWrite = false
     func read() -> Policy.Snapshot? { current }
     func write(_ change: Policy.Change) -> Bool {
         writes.append(change)
+        if discardNextWrite {
+            discardNextWrite = false
+            return false
+        }
         scheduled = change.applying(to: current)
         return true
     }
@@ -16,16 +23,17 @@ final class DelayedHAL {
 let driver = DelayedHAL()
 let original = driver.current
 var stored: Policy.Lease?
-func issue(_ change: Policy.Change, from before: Policy.Snapshot) -> OutputMuteWrite.Result {
-    OutputMuteWrite.issue(change, from: before, original: original, previous: stored,
+func issue(_ change: Policy.Change, direction: Policy.Direction, from before: Policy.Snapshot) -> OutputMuteWrite.Result {
+    OutputMuteWrite.issue(change, direction: direction, from: before, original: original, previous: stored,
                           save: { stored = $0; return true }, allowed: { true },
                           read: driver.read, write: { change in
                               precondition(stored?.owned == [before, change.applying(to: before)], "journal before write")
+                              precondition(stored?.direction == direction)
                               return driver.write(change)
                           })
 }
 
-guard case .pending = issue(.mute(true), from: original) else { fatalError("write initially invisible") }
+guard case .pending = issue(.mute(true), direction: .mute, from: original) else { fatalError("write initially invisible") }
 var observer = OutputMuteWrite.Observation()
 for t in [0.0, 0.5, 1.0, 1.5] {
     precondition(observer.inspect(stored!, current: driver.read(), now: t) == .waiting)
@@ -35,26 +43,65 @@ driver.settle()
 precondition(observer.inspect(stored!, current: driver.read(), now: 2) == .confirmed)
 let muted = driver.current
 precondition(Policy.restoration(stored!, current: muted) == .restore([.mute(false)]))
-guard case .pending = issue(.mute(false), from: muted) else { fatalError("restore also delayed") }
+guard case .pending = issue(.mute(false), direction: .restore, from: muted) else { fatalError("restore also delayed") }
 observer = .init()
 precondition(observer.inspect(stored!, current: driver.read(), now: 3) == .waiting)
 driver.settle()
 precondition(observer.inspect(stored!, current: driver.read(), now: 4) == .confirmed && driver.current == original)
 
-guard case .pending = issue(.mute(true), from: original) else { fatalError("write initially invisible") }
+guard case .pending = issue(.mute(true), direction: .mute, from: original) else { fatalError("write initially invisible") }
 observer = .init()
 for t in [10.0, 11.0, 12.0] {
     precondition(observer.inspect(stored!, current: driver.read(), now: t) == .waiting)
 }
 precondition(observer.inspect(stored!, current: driver.read(), now: 13) == .needsReview && stored != nil)
+stored?.needsReview = true
+precondition(Policy.review(stored!, current: driver.read()) == .keep, "audible now does not cancel an in-flight mute")
 driver.current.volumes[0] = 0.75
 precondition(observer.inspect(stored!, current: driver.read(), now: 14) == .needsReview)
-stored?.needsReview = true
 driver.settle()
 precondition(Policy.restoration(stored!, current: driver.read()) == .leaveAlone, "late state is not adopted automatically")
 precondition(driver.writes == [.mute(true), .mute(false), .mute(true)], "uncertainty does not write again")
 
-let refused = OutputMuteWrite.issue(.mute(true), from: original, original: original, previous: nil,
+let refused = OutputMuteWrite.issue(.mute(true), direction: .mute, from: original, original: original, previous: nil,
     save: { _ in false }, allowed: { true }, read: driver.read, write: { _ in fatalError("write without journal") })
 guard case .blocked = refused else { fatalError("expected blocked") }
 print("Delayed fake HAL: stale snapshots retain journal, late mute and restore confirm; timeout/manual edit require review")
+
+// Exercise the review decision and then run the chosen restore through the
+// same journal-before-HAL writer that the menu action uses.
+func clickRestore() -> Bool {
+    guard let pending = stored, case .useSnapshot(let before) = Policy.review(pending, current: driver.read()),
+          case .restore(let changes) = Policy.restoration(.init(original: pending.original, owned: [before]), current: before)
+    else { return false }
+    precondition(changes == [.mute(false)])
+    guard case .pending = issue(changes[0], direction: .restore, from: before) else {
+        fatalError("retry must reach the delayed driver")
+    }
+    return true
+}
+
+driver.discardNextWrite = true
+guard case .pending = issue(.mute(false), direction: .restore, from: muted) else { fatalError("failed restore") }
+observer = .init()
+for t in [20.0, 21.0, 22.0] {
+    precondition(observer.inspect(stored!, current: driver.read(), now: t) == .waiting)
+}
+precondition(observer.inspect(stored!, current: driver.read(), now: 23) == .needsReview)
+stored?.needsReview = true
+let encoded = try JSONEncoder().encode(stored!)
+stored = try JSONDecoder().decode(Policy.Lease.self, from: encoded)
+precondition(stored?.direction == .restore)
+let older = Policy.Lease(original: original, owned: [muted, original], needsReview: true)
+precondition(Policy.review(older, current: muted) == .useSnapshot(muted), "older journals can be recovered too")
+
+let beforeRetry = driver.writes.count
+driver.current.volumes[0] = 0.9
+precondition(!clickRestore() && driver.writes.count == beforeRetry)
+precondition(driver.current.volumes[0] == 0.9 && stored?.needsReview == true)
+driver.current = muted
+precondition(clickRestore() && driver.writes.count == beforeRetry + 1)
+driver.settle()
+observer = .init()
+precondition(observer.inspect(stored!, current: driver.read(), now: 24) == .confirmed && driver.current == original)
+print("Fake HAL: failed restore → Retry writes again and restores original; external volume → no write")

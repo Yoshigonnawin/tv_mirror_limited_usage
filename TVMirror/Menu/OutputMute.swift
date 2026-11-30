@@ -158,14 +158,14 @@ final class OutputMute {
             }
             let snapshot = device.snapshot(elements: Set(lease.original.volumes.keys))
             if lease.needsReview == true {
-                if review, snapshot == lease.owned.last, let snapshot {
-                    lease = .init(original: lease.original, owned: [snapshot])
-                    journal.devices[uid] = lease
-                    dirty = true
-                } else if review, let snapshot, !isSilent(snapshot) {
-                    forget(uid) // User already returned the sound; do not write to the device.
+                switch review ? Policy.review(lease, current: snapshot) : .keep {
+                case .useSnapshot(let reviewed):
+                    // Retain the pending pair on disk until the write-ahead transaction succeeds.
+                    lease = .init(original: lease.original, owned: [reviewed])
+                case .forget:
+                    forget(uid)
                     continue
-                } else {
+                case .keep:
                     recoveryFailure = true
                     continue
                 }
@@ -211,7 +211,7 @@ final class OutputMute {
             case .restore(let changes):
                 if appliedUID == uid { continue }
                 guard let snapshot else { continue }
-                switch apply(changes, to: device, startingAt: snapshot, original: lease.original) {
+                switch apply(changes, direction: .restore, to: device, startingAt: snapshot, original: lease.original) {
                 case .confirmed: onResult?("Звук устройства вывода восстановлен")
                 case .pending: continue
                 case .blocked:
@@ -239,7 +239,7 @@ final class OutputMute {
 
     private func acquireMute(_ uid: String, device: HAL.Device, changes: [Policy.Change],
                              current: Policy.Snapshot, original: Policy.Snapshot) {
-        switch apply(changes, to: device, startingAt: current, original: original, requireDefault: true) {
+        switch apply(changes, direction: .mute, to: device, startingAt: current, original: original) {
         case .blocked:
             acquiringUID = nil
             untouched.insert(uid)
@@ -280,17 +280,17 @@ final class OutputMute {
 
     private enum WriteResult { case confirmed, pending, blocked }
 
-    private func apply(_ changes: [Policy.Change], to device: HAL.Device, startingAt snapshot: Policy.Snapshot,
-                       original: Policy.Snapshot, requireDefault: Bool = false) -> WriteResult {
+    private func apply(_ changes: [Policy.Change], direction: Policy.Direction, to device: HAL.Device,
+                       startingAt snapshot: Policy.Snapshot, original: Policy.Snapshot) -> WriteResult {
         let elements = Set(original.volumes.keys)
         var current = snapshot
         for change in changes {
-            let result = OutputMuteWrite.issue(change, from: current, original: original,
+            let result = OutputMuteWrite.issue(change, direction: direction, from: current, original: original,
                 previous: journal.devices[device.uid], save: { lease in
                     journal.devices[device.uid] = lease
                     dirty = true
                     return persist()
-                }, allowed: { !requireDefault || HAL.defaultOutput()?.uid == device.uid },
+                }, allowed: { direction == .restore || HAL.defaultOutput()?.uid == device.uid },
                 read: { device.snapshot(elements: elements) }, write: device.write)
             switch result {
             case .blocked: return .blocked

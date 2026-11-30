@@ -18,12 +18,48 @@ enum OutputMutePolicy {
         }
     }
 
+    enum Direction: String, Codable { case mute, restore }
+
     struct Lease: Codable {
         let original: Snapshot
         // Up to two snapshots: immediately before and after the one write
         // that was in flight. Either can be on the device after a crash.
         let owned: [Snapshot]
         var needsReview: Bool?
+        var direction: Direction?
+
+        var pendingDirection: Direction? {
+            guard owned.count == 2 else { return nil }
+            if let direction { return direction }
+            // Older version-2 entries stored the same pair but no direction.
+            // Infer it only when the one changed control returns to its original value.
+            let before = owned[0], after = owned[1]
+            guard before.volumes.keys == after.volumes.keys, before.volumes.keys == original.volumes.keys else { return nil }
+            let levels = before.volumes.keys.filter { before.volumes[$0] != after.volumes[$0] }
+            if before.muted != after.muted, levels.isEmpty, let mute = after.muted, mute == original.muted {
+                return .restore
+            }
+            if before.muted == after.muted, levels.count == 1, let element = levels.first,
+               after.volumes[element] == original.volumes[element] {
+                return .restore
+            }
+            return nil
+        }
+    }
+
+    enum Review: Equatable { case useSnapshot(Snapshot), forget, keep }
+
+    static func review(_ lease: Lease, current: Snapshot?) -> Review {
+        guard let current else { return .keep }
+        if current == lease.owned.last { return .useSnapshot(current) }
+        if lease.owned.count == 2 {
+            if lease.pendingDirection == .restore, current == lease.owned.first {
+                return .useSnapshot(current)
+            }
+            // In particular, a pending mute can still apply after this audible read.
+            return .keep
+        }
+        return current.muted != true && current.volumes.values.contains(where: { $0 > 0 }) ? .forget : .keep
     }
 
     struct Journal: Codable {

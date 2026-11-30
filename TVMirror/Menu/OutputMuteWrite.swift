@@ -8,11 +8,11 @@ enum OutputMuteWrite {
         case blocked
     }
 
-    static func issue(_ change: Policy.Change, from before: Policy.Snapshot, original: Policy.Snapshot,
+    static func issue(_ change: Policy.Change, direction: Policy.Direction, from before: Policy.Snapshot, original: Policy.Snapshot,
                       previous: Policy.Lease?, save: (Policy.Lease?) -> Bool,
                       allowed: () -> Bool, read: () -> Policy.Snapshot?, write: (Policy.Change) -> Bool) -> Result {
         let after = change.applying(to: before)
-        guard save(.init(original: original, owned: [before, after])) else {
+        guard save(.init(original: original, owned: [before, after], direction: direction)) else {
             _ = save(previous)
             return .blocked
         }
