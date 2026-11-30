@@ -35,6 +35,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stream.onResult = { [weak self] action, result in self?.record(action, result) }
         stream.onTVObserved = { [weak self] tv in self?.rememberName(tv) }
         stream.outputMute.onResult = { [weak self] result in self?.record("Глушить звук Mac", result) }
+        stream.outputMute.onChange = { [weak self] in self?.updateStatus() }
         stream.outputMute.prepare(enabled: muteMac)
         let shutdown = Shutdown { [weak self] code in
             Task {
@@ -57,7 +58,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: stream.status)
         image?.isTemplate = true
         statusItem.button?.image = image
-        statusItem.button?.toolTip = stream.status
+        statusItem.button?.toolTip = [stream.status, stream.outputMute.status.title].compactMap { $0 }.joined(separator: "\n")
         statusLine?.title = stream.status
     }
 
@@ -91,6 +92,15 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(television, "Ввести IP…", #selector(enterIP), enabled: idle)
         menu.addItem(.separator())
         add(menu, "Глушить звук Mac во время трансляции", #selector(toggleMuteMac), checked: muteMac, enabled: !quitting)
+        if let audio = stream.outputMute.status.title {
+            let item = NSMenuItem(title: audio, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+        if stream.outputMute.hasJournal {
+            let title = stream.outputMute.status == .needsAttention ? "Вернуть звук Mac — Повторить" : "Вернуть звук Mac"
+            add(menu, title, #selector(restoreMacSound))
+        }
         add(menu, "Открыть лог", #selector(openLog))
         add(menu, "Что-то не работает…", #selector(reportIssue), enabled: !quitting)
         add(menu, "Показать отчёты в Finder", #selector(showReports))
@@ -167,6 +177,11 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaults.set(enabled, forKey: "menu.muteMac")
         record("Глушить звук Mac", enabled ? "Включено" : "Выключено")
         stream.outputMute.setEnabled(enabled)
+    }
+
+    @objc private func restoreMacSound() {
+        record("Вернуть звук Mac", "Запрошена проверка и восстановление")
+        stream.outputMute.restoreNow()
     }
 
     @objc private func changeMode(_ sender: NSMenuItem) {
@@ -343,7 +358,11 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quitting = true
         discoverTask?.cancel()
         await stream.stopAndWait()
-        record("Выйти", "Очистка завершена")
+        if stream.outputMute.cleanupComplete {
+            record("Выйти", "Очистка завершена")
+        } else {
+            record("Выйти", "Звук не восстановлен; проверьте звук Mac после повторного запуска")
+        }
     }
 
     private func notice(_ title: String, _ text: String) {

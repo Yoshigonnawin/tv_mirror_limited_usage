@@ -23,6 +23,7 @@ enum OutputMutePolicy {
         // Up to two snapshots: immediately before and after the one write
         // that was in flight. Either can be on the device after a crash.
         let owned: [Snapshot]
+        var needsReview: Bool?
     }
 
     struct Journal: Codable {
@@ -64,6 +65,7 @@ enum OutputMutePolicy {
     }
 
     static func restoration(_ lease: Lease, current: Snapshot?) -> Decision {
+        guard lease.needsReview != true else { return .leaveAlone }
         guard let current else { return .retryWhenReadable }
         let original = lease.original
         guard current != original, lease.owned.contains(current),
