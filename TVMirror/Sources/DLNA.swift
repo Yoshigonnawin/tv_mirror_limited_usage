@@ -6,6 +6,7 @@ struct TV: Identifiable, Hashable, Codable {
     var name: String
     var model: String?
     var controlURL: String?     // AVTransport (DLNA)
+    var renderingControl: DLNAServiceEndpoint?
     var samsung = false         // answers Samsung's device-info API (:8001) — such TVs are listed first
     var id: String { ip }
 
@@ -22,6 +23,7 @@ enum DLNA {
     private static let stopTimeout = 3.0
     private static let stopSession = directSession(timeout: stopTimeout, resourceTimeout: stopTimeout, delegate: NoRedirects())
     private static let telemetrySession = directSession(timeout: 1, resourceTimeout: 1, delegate: NoRedirects())
+    private static let renderingSession = directSession(timeout: 2, resourceTimeout: 2, delegate: NoRedirects())
 
     struct SoapError: LocalizedError {
         let text: String
@@ -41,7 +43,7 @@ enum DLNA {
             for (loc, source) in locations { g.addTask { await describe(location: loc, host: source) } }
             for await tv in g {
                 guard let tv else { continue }
-                if found[tv.ip]?.controlURL == nil { found[tv.ip] = tv }
+                if found[tv.ip]?.renderingControl == nil { found[tv.ip] = tv }
             }
         }
         var result: [TV] = []
@@ -152,26 +154,10 @@ enum DLNA {
     static func describe(location: String, host: String) async -> TV? {
         guard isPrivateIPv4(host), let url = URL(string: location), url.scheme == "http", url.host == host,
               let data = try? await Net.get(url, timeout: 3),
-              let doc = try? XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever]) else { return nil }
-        func text(_ xpath: String, in node: XMLNode? = nil) -> String? {
-            let n = try? (node ?? doc).nodes(forXPath: xpath).first
-            let s = n?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (s?.isEmpty ?? true) ? nil : s
-        }
-        let base = text("//*[local-name()='URLBase']").flatMap { URL(string: $0) } ?? url
-        var control: String?
-        for svc in (try? doc.nodes(forXPath: "//*[local-name()='service']")) ?? [] {
-            guard let type = text("./*[local-name()='serviceType']", in: svc), type.contains("AVTransport"),
-                  let c = text("./*[local-name()='controlURL']", in: svc) else { continue }
-            guard let u = URL(string: c, relativeTo: base)?.absoluteURL, u.scheme == "http", u.host == host else { continue }
-            control = u.absoluteString
-            break
-        }
-        guard control != nil else { return nil }
-        let name = text("//*[local-name()='friendlyName']")
-        name.map { Redact.hide($0, as: "<TV name>") }
-        return TV(ip: host, name: name ?? host,
-                  model: text("//*[local-name()='modelName']"), controlURL: control)
+              let desc = DLNADeviceDescription(data: data, at: url, host: host) else { return nil }
+        desc.name.map { Redact.hide($0, as: "<TV name>") }
+        return TV(ip: host, name: desc.name ?? host, model: desc.model,
+                  controlURL: desc.transport.controlURL, renderingControl: desc.rendering)
     }
 
     struct SamsungInfo { let name: String?; let model: String? }
@@ -190,17 +176,17 @@ enum DLNA {
 
     @discardableResult
     static func soap(_ control: String, _ action: String, _ args: [(String, String)],
-                     timeout: Double = 5, session: URLSession = Net.session) async throws -> String {
+                     timeout: Double = 5, session: URLSession = Net.session, service: String = avt) async throws -> String {
         let inner = args.map { "<\($0.0)>\(xmlEscape($0.1))</\($0.0)>" }.joined()
         let body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
             "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">" +
-            "<s:Body><u:\(action) xmlns:u=\"\(avt)\">\(inner)</u:\(action)></s:Body></s:Envelope>"
+            "<s:Body><u:\(action) xmlns:u=\"\(service)\">\(inner)</u:\(action)></s:Body></s:Envelope>"
         guard let url = URL(string: control) else { throw SoapError(text: tr("bad address \(control)", "плохой адрес \(control)")) }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.httpBody = Data(body.utf8)
         req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
-        req.setValue("\"\(avt)#\(action)\"", forHTTPHeaderField: "SOAPAction")
+        req.setValue("\"\(service)#\(action)\"", forHTTPHeaderField: "SOAPAction")
         req.timeoutInterval = timeout
         let (data, resp) = try await session.data(for: req)
         let text = String(decoding: data, as: UTF8.self)
@@ -209,6 +195,42 @@ enum DLNA {
             throw SoapError(text: tr("the TV rejected \(action): HTTP \(http.statusCode)", "ТВ отклонил \(action): HTTP \(http.statusCode)"))
         }
         return text
+    }
+
+    private static func rendering(_ tv: TV, _ action: String, _ value: (String, String)? = nil) async throws -> (String, String) {
+        guard let endpoint = tv.renderingControl, isPrivateIPv4(tv.ip),
+              DLNAServiceEndpoint.matches(endpoint.type, service: "RenderingControl"),
+              let base = URL(string: "http://\(tv.ip)"),
+              let url = DLNAServiceEndpoint.resolve(endpoint.controlURL, relativeTo: base, host: tv.ip)
+        else { throw SoapError(text: "RenderingControl unavailable") }
+        try Task.checkCancellation()
+        var args = RenderingControl.channel
+        if let value { args.append(value) }
+        let xml = try await soap(url.absoluteString, action, args, timeout: 2, session: renderingSession, service: endpoint.type)
+        try Task.checkCancellation()
+        return (xml, endpoint.type)
+    }
+
+    static func getVolume(_ tv: TV) async throws -> Int {
+        let (xml, type) = try await rendering(tv, "GetVolume")
+        guard let volume = RenderingControl.volume(in: xml, service: type) else { throw SoapError(text: "Invalid GetVolume response") }
+        return volume
+    }
+
+    static func getMute(_ tv: TV) async throws -> Bool {
+        let (xml, type) = try await rendering(tv, "GetMute")
+        guard let muted = RenderingControl.mute(in: xml, service: type) else { throw SoapError(text: "Invalid GetMute response") }
+        return muted
+    }
+
+    static func setVolume(_ tv: TV, to value: Int) async throws {
+        let (xml, type) = try await rendering(tv, "SetVolume", ("DesiredVolume", String(min(100, max(0, value)))))
+        guard RenderingControl.acknowledged("SetVolume", response: xml, service: type) else { throw SoapError(text: "Invalid SetVolume response") }
+    }
+
+    static func setMute(_ tv: TV, to muted: Bool) async throws {
+        let (xml, type) = try await rendering(tv, "SetMute", ("DesiredMute", muted ? "1" : "0"))
+        guard RenderingControl.acknowledged("SetMute", response: xml, service: type) else { throw SoapError(text: "Invalid SetMute response") }
     }
 
     static func didl(_ url: String, title: String = tr("Mac screen", "Экран Mac")) -> String {

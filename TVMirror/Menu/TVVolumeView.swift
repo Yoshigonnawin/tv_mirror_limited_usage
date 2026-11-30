@@ -1,0 +1,42 @@
+import AppKit
+
+@MainActor
+final class TVVolumeView: NSStackView {
+    private let label = NSTextField(labelWithString: "")
+    private let slider: NSSlider
+    private let mute: NSButton
+    private var previousVolume: Int?
+    private var previousRevision: Int?
+
+    init(target: MenuBarApp) {
+        slider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: target, action: #selector(MenuBarApp.setTVVolume(_:)))
+        mute = NSButton(title: "Без звука", target: target, action: #selector(MenuBarApp.toggleTVMute))
+        super.init(frame: .zero)
+        orientation = .horizontal
+        alignment = .centerY
+        spacing = 8
+        detachesHiddenViews = true
+        slider.isContinuous = false
+        slider.setAccessibilityLabel("Громкость ТВ")
+        slider.widthAnchor.constraint(equalToConstant: 100).isActive = true
+        mute.setAccessibilityLabel("Включить или выключить звук телевизора")
+        [label, slider, mute].forEach { addArrangedSubview($0) }
+    }
+
+    required init?(coder: NSCoder) { fatalError("Programmatic view") }
+
+    func update(_ state: TVAudio.State?, enabled: Bool) {
+        isHidden = state == nil
+        label.stringValue = state?.title ?? ""
+        if let level = state?.volume, level != previousVolume || state?.volumeRevision != previousRevision {
+            slider.integerValue = level
+        }
+        previousVolume = state?.volume
+        previousRevision = state?.volumeRevision
+        slider.isHidden = state?.volume == nil
+        slider.isEnabled = enabled
+        mute.isHidden = state?.volume == nil || state?.muted == nil
+        mute.isEnabled = enabled
+        mute.title = state?.muted == true ? "Включить звук" : "Без звука"
+    }
+}

@@ -51,6 +51,7 @@ final class MenuStream {
     private(set) var detail = ""
     private var cleanup: Task<Void, Never>?
     let outputMute = OutputMute()
+    let tvAudio = TVAudio()
     var onChange: (() -> Void)?
     var onResult: ((String, String) -> Void)?
     var onTVObserved: ((TV) -> Void)?
@@ -76,6 +77,7 @@ final class MenuStream {
     private func show(_ phase: Phase, _ detail: String = "") {
         self.phase = phase
         self.detail = detail
+        tvAudio.follow(phase == .playing ? session?.tv : nil)
         outputMute.setStreaming(phase == .playing && session?.reconnect.shouldMuteMac == true)
         onChange?()
     }

@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreServices
 import os
 import ServiceManagement
@@ -6,6 +7,7 @@ import ServiceManagement
 @MainActor
 final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let stream = MenuStream()
+    private let mediaTap = MediaVolumeTap()
     private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let menu = NSMenu()
     private let defaults = UserDefaults.standard
@@ -18,6 +20,9 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var openAfterModal = false
     private var loginEnabled = false
     private var statusLine: NSMenuItem?
+    private weak var menuVolume: TVVolumeView?
+    private var mediaTapFailed = false
+    private var mediaKeysActive = false
     private var recentActions: [IssueReport.Action] = []
     private var recentErrors: [String] = []
     private var deviceNames: Set<String> = []
@@ -25,6 +30,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var selectedIP: String? { defaults.string(forKey: "menu.tvIP") }
     private var extend: Bool { defaults.object(forKey: "menu.extend") as? Bool ?? true }
     private var muteMac: Bool { defaults.object(forKey: "menu.muteMac") as? Bool ?? true }
+    private var wantsMediaKeys: Bool { defaults.bool(forKey: "menu.tvMediaKeys") }
 
     private static let reopenRequest = Notification.Name("local.tvmirror.menu.show-controls")
 
@@ -72,6 +78,14 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stream.onTVObserved = { [weak self] tv in self?.rememberName(tv) }
         stream.outputMute.onResult = { [weak self] result in self?.record("Глушить звук Mac", result) }
         stream.outputMute.onChange = { [weak self] in self?.updateStatus() }
+        stream.tvAudio.onChange = { [weak self] in self?.updateStatus() }
+        mediaTap.onKey = { [weak self] key in self?.routeMediaKey(key) ?? false }
+        mediaTap.onDisabled = { [weak self] in
+            guard let self else { return }
+            self.mediaTapFailed = true
+            log("audio: macOS disabled the TV volume key tap; slider remains available")
+            DispatchQueue.main.async { [weak self] in self?.updateStatus() }
+        }
         let noticeURL = Self.cleanupNotice
         let shutdown = Shutdown(onForcedExit: { code in
             let reason = code == 124 ? "Превышено время завершения." : "Получен повторный сигнал остановки."
@@ -101,6 +115,8 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationDidBecomeActive(_ notification: Notification) { updateStatus() }
 
     @objc private nonisolated func receivedReopen(_ notification: Notification) {
         // Distributed notifications can be delivered on a different thread.
@@ -173,10 +189,12 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             canSearch: discoverTask == nil && !quitting, muteMac: muteMac,
                             audioStatus: audio.status.title,
                             restoreTitle: audio.hasJournal ? (audio.status == .needsAttention ? "Вернуть звук Mac — Повторить" : "Вернуть звук Mac") : nil,
+                            tvAudio: stream.tvAudio.state, mediaKeys: wantsMediaKeys, mediaKeyHint: mediaKeyHint,
                             loginEnabled: loginEnabled, quitting: quitting)
     }
 
     private func updateStatus() {
+        syncMediaKeys()
         let symbol: String
         switch stream.phase {
         case .idle: symbol = "tv"
@@ -189,6 +207,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.image = image
         statusItem.button?.toolTip = [stream.status, stream.outputMute.status.title].compactMap { $0 }.joined(separator: "\n")
         statusLine?.title = stream.status
+        menuVolume?.update(stream.tvAudio.state, enabled: !quitting)
         if let controlWindow, controlWindow.window.isVisible { controlWindow.update(controlState) }
         let audio = stream.outputMute.status
         if presentation.observeAudioWarning(audio == .needsAttention || audio == .waitingForDevice) {
@@ -230,6 +249,28 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let title = state.restoreTitle {
             add(menu, title, #selector(restoreMacSound))
+        }
+        if state.tvAudio != nil {
+            let item = NSMenuItem()
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 30))
+            let volume = TVVolumeView(target: self)
+            volume.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(volume)
+            NSLayoutConstraint.activate([
+                volume.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                volume.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+                volume.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -14)
+            ])
+            volume.update(state.tvAudio, enabled: !state.quitting)
+            item.view = container
+            menu.addItem(item)
+            menuVolume = volume
+        }
+        add(menu, "Клавиши громкости Mac управляют ТВ", #selector(toggleMediaKeys), checked: state.mediaKeys, enabled: !state.quitting)
+        if let hint = state.mediaKeyHint {
+            let item = NSMenuItem(title: hint, action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
         }
         add(menu, "Открыть лог", #selector(openLog))
         add(menu, "Что-то не работает…", #selector(reportIssue), enabled: !state.quitting)
@@ -316,6 +357,81 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         record("Вернуть звук Mac", "Запрошена проверка и восстановление")
         stream.outputMute.restoreNow()
         updateStatus()
+    }
+
+    @objc func setTVVolume(_ sender: NSSlider) {
+        guard !quitting, stream.phase == .playing, stream.tvAudio.state?.volume != nil else { return }
+        record("Громкость ТВ", "Запрошено \(sender.integerValue)%")
+        stream.tvAudio.setVolume(sender.integerValue)
+    }
+
+    @objc func toggleTVMute() {
+        guard !quitting, stream.phase == .playing, stream.tvAudio.state?.muted != nil else { return }
+        record("Звук ТВ", "Запрошено переключение mute")
+        stream.tvAudio.toggleMute()
+    }
+
+    @objc func toggleMediaKeys() {
+        guard !quitting else { return }
+        let enable = !wantsMediaKeys
+        defer { updateStatus() }
+        if enable && !AXIsProcessTrusted() {
+            let alert = NSAlert()
+            alert.messageText = "Передавать клавиши громкости телевизору?"
+            alert.informativeText = "Чтобы клавиши не снимали mute на Mac, macOS требует разрешение «Универсальный доступ» для TVMirror Menu. Разрешите его в настройках или пользуйтесь слайдером «Громкость ТВ» без разрешения."
+            alert.addButton(withTitle: "Запросить доступ")
+            alert.addButton(withTitle: "Только слайдер")
+            guard runModal(alert) == .alertFirstButtonReturn else {
+                record("Клавиши громкости ТВ", "Разрешение не запрошено; используется слайдер")
+                return
+            }
+            let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+        }
+        defaults.set(enable, forKey: "menu.tvMediaKeys")
+        mediaTapFailed = false
+        record("Клавиши громкости ТВ", enable ? "Включены" : "Выключены")
+    }
+
+    private var mediaKeyHint: String? {
+        guard wantsMediaKeys else { return nil }
+        if mediaKeysActive { return "Клавиши управляют ТВ" }
+        if mediaTapFailed || !AXIsProcessTrusted() { return "Клавиши недоступны — используйте слайдер ТВ" }
+        return "Клавиши работают, пока Menu глушит Mac"
+    }
+
+    private func syncMediaKeys() {
+        let wasActive = mediaKeysActive
+        if wantsMediaKeys, !quitting, stream.outputMute.isAutoMuted, stream.phase == .playing,
+           stream.tvAudio.state?.volume != nil, AXIsProcessTrusted() {
+            mediaKeysActive = !mediaTapFailed && mediaTap.start()
+            if !mediaKeysActive && !mediaTapFailed {
+                mediaTapFailed = true
+                log("audio: TV volume key tap unavailable; use the slider")
+            }
+        } else {
+            mediaTap.stop()
+            mediaKeysActive = false
+            mediaTapFailed = false
+        }
+        if mediaKeysActive != wasActive {
+            log("audio: TV volume key routing \(mediaKeysActive ? "active" : "inactive")")
+        }
+    }
+
+    private func routeMediaKey(_ event: MediaVolumeKey) -> Bool {
+        guard mediaKeysActive, stream.outputMute.isAutoMuted, stream.phase == .playing,
+              stream.tvAudio.state?.volume != nil else { return false }
+        if event.pressed {
+            switch event.key {
+            case .up: stream.tvAudio.step(2)
+            case .down: stream.tvAudio.step(-2)
+            case .mute:
+                if !event.repeated { stream.tvAudio.toggleMute() }
+            }
+        }
+        // Consume the paired up event too; unrelated media keys pass through.
+        return true
     }
 
     @objc func changeMode(_ sender: Any) {
@@ -516,6 +632,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func finish() async {
         quitting = true
+        syncMediaKeys()
         record("Выйти", "Запрошено завершение")
         discoverTask?.cancel()
         await stream.stopAndWait()

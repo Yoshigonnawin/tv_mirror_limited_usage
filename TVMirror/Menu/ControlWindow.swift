@@ -19,6 +19,9 @@ struct MenuControls {
     let muteMac: Bool
     let audioStatus: String?
     let restoreTitle: String?
+    let tvAudio: TVAudio.State?
+    let mediaKeys: Bool
+    let mediaKeyHint: String?
     let loginEnabled: Bool
     let quitting: Bool
 }
@@ -41,6 +44,9 @@ final class ControlWindow: NSObject, NSWindowDelegate {
     private let enterIP: NSButton
     private let muteMac: NSButton
     private let restore: NSButton
+    private let tvVolume: TVVolumeView
+    private let mediaKeys: NSButton
+    private let mediaKeyHint = NSTextField(wrappingLabelWithString: "")
     private let report: NSButton
     private let login: NSButton
     private let quit: NSButton
@@ -57,22 +63,26 @@ final class ControlWindow: NSObject, NSWindowDelegate {
         muteMac = NSButton(checkboxWithTitle: "Глушить звук Mac во время трансляции", target: target,
                            action: #selector(MenuBarApp.toggleMuteMac))
         restore = NSButton(title: "Вернуть звук Mac", target: target, action: #selector(MenuBarApp.restoreMacSound))
+        tvVolume = TVVolumeView(target: target)
+        mediaKeys = NSButton(checkboxWithTitle: "Клавиши громкости Mac управляют ТВ", target: target,
+                             action: #selector(MenuBarApp.toggleMediaKeys))
         report = NSButton(title: "Что-то не работает…", target: target, action: #selector(MenuBarApp.reportIssue))
         login = NSButton(checkboxWithTitle: "Запускать при входе", target: target, action: #selector(MenuBarApp.toggleLogin))
         quit = NSButton(title: "Выйти", target: target, action: #selector(MenuBarApp.quit))
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 380),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 445),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init()
         window.title = "TVMirror — Управление"
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.delegate = self
-        window.contentMinSize = NSSize(width: 520, height: 380)
+        window.contentMinSize = NSSize(width: 520, height: 445)
 
         status.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
         status.lineBreakMode = .byTruncatingTail
         status.maximumNumberOfLines = 3
         audioStatus.textColor = .secondaryLabelColor
+        mediaKeyHint.textColor = .secondaryLabelColor
         mode.target = target
         mode.action = #selector(MenuBarApp.changeMode(_:))
         mode.setAccessibilityLabel("Режим экрана")
@@ -88,7 +98,7 @@ final class ControlWindow: NSObject, NSWindowDelegate {
             status, row([interactive, kino, stop, reconnect]),
             row([NSTextField(labelWithString: "Режим:"), mode]),
             row([NSTextField(labelWithString: "Телевизор:"), television, discover, enterIP]),
-            muteMac, audioStatus, restore,
+            muteMac, audioStatus, restore, tvVolume, mediaKeys, mediaKeyHint,
             row([log, report, reports]), row([login, quit])
         ])
         ready.orientation = .vertical
@@ -104,7 +114,8 @@ final class ControlWindow: NSObject, NSWindowDelegate {
                 ready.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
                 ready.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -20),
                 status.widthAnchor.constraint(equalTo: ready.widthAnchor),
-                audioStatus.widthAnchor.constraint(equalTo: ready.widthAnchor)
+                audioStatus.widthAnchor.constraint(equalTo: ready.widthAnchor),
+                mediaKeyHint.widthAnchor.constraint(equalTo: ready.widthAnchor)
             ])
         }
         window.center()
@@ -153,6 +164,11 @@ final class ControlWindow: NSObject, NSWindowDelegate {
         audioStatus.isHidden = state.audioStatus == nil
         restore.title = state.restoreTitle ?? "Вернуть звук Mac"
         restore.isHidden = state.restoreTitle == nil
+        tvVolume.update(state.tvAudio, enabled: !state.quitting)
+        mediaKeys.state = state.mediaKeys ? .on : .off
+        mediaKeys.isEnabled = !state.quitting
+        mediaKeyHint.stringValue = state.mediaKeyHint ?? ""
+        mediaKeyHint.isHidden = state.mediaKeyHint == nil
         report.isEnabled = !state.quitting
         login.state = state.loginEnabled ? .on : .off
         login.isEnabled = !state.quitting
