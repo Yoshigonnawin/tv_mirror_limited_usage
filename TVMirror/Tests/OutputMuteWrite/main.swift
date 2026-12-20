@@ -68,6 +68,27 @@ let refused = OutputMuteWrite.issue(.mute(true), direction: .mute, from: origina
 guard case .blocked = refused else { fatalError("expected blocked") }
 print("Delayed fake HAL: stale snapshots retain journal, late mute and restore confirm; timeout/manual edit require review")
 
+// A route glitch at the final pre-write check is retryable only after rollback.
+for rollbackOK in [true, false] {
+    let prior = Policy.Lease(original: original, owned: [muted])
+    var saved: Policy.Lease?
+    let result = OutputMuteWrite.issue(.volume(0, 0), direction: .mute, from: muted, original: original,
+        previous: prior, save: { lease in
+            saved = lease
+            return lease?.owned.count == 2 || rollbackOK
+        }, allowed: { false }, read: driver.read, write: { _ in fatalError("route changed") })
+    precondition(saved?.owned == prior.owned)
+    switch (result, rollbackOK) {
+    case (.routeChanged, true), (.blocked, false): break
+    default: fatalError("only a clean rollback may retry automatically")
+    }
+}
+let edited = OutputMuteWrite.issue(.mute(true), direction: .mute, from: original, original: original,
+    previous: nil, save: { _ in true }, allowed: { true }, read: { .init(muted: false, volumes: [0: 0.6]) },
+    write: { _ in fatalError("user edited volume") })
+guard case .blocked = edited else { fatalError("manual edits are not transient route glitches") }
+print("Fake HAL: route loss rolls back before retry, manual edits and failed rollback remain blocked")
+
 // Exercise the review decision and then run the chosen restore through the
 // same journal-before-HAL writer that the menu action uses.
 func clickRestore() -> Bool {

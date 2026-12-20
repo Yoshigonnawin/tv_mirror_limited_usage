@@ -2,6 +2,8 @@ enum OutputMutePolicy {
     struct Snapshot: Codable, Equatable {
         var muted: Bool?
         var volumes: [UInt32: Float]
+
+        var isAudible: Bool { muted != true && volumes.values.contains { $0 > 0 } }
     }
 
     enum Change: Equatable {
@@ -63,7 +65,7 @@ enum OutputMutePolicy {
             // In particular, a pending mute can still apply after this audible read.
             return .keep
         }
-        return current.muted != true && current.volumes.values.contains(where: { $0 > 0 }) ? .forget : .keep
+        return current.isAudible ? .forget : .keep
     }
 
     struct Journal: Codable {
@@ -102,6 +104,7 @@ enum OutputMutePolicy {
         private var devices: Set<String> = []
         mutating func reset() { devices.removeAll() }
         mutating func record(_ device: String) { devices.insert(device) }
+        mutating func remove(_ device: String) { devices.remove(device) }
         func allowsMute(_ device: String) -> Bool { !devices.contains(device) }
     }
 
@@ -109,8 +112,7 @@ enum OutputMutePolicy {
 
     static func departure(_ lease: Lease, current: Snapshot) -> Departure {
         if current == lease.original { return .original }
-        return current.muted != true && current.volumes.values.contains(where: { $0 > 0 })
-            ? .userAudible : .uncertainSilence
+        return current.isAudible ? .userAudible : .uncertainSilence
     }
 
     static func ownsConfirmedHardwareMute(_ lease: Lease) -> Bool {

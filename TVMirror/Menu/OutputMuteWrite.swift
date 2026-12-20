@@ -5,6 +5,7 @@ enum OutputMuteWrite {
     enum Result {
         case confirmed(Policy.Lease)
         case pending
+        case routeChanged
         case blocked
     }
 
@@ -16,7 +17,11 @@ enum OutputMuteWrite {
             _ = save(previous)
             return .blocked
         }
-        guard allowed(), read() == before else {
+        guard allowed() else {
+            // No write was issued. A transient loss of the default output can be retried.
+            return save(previous) ? .routeChanged : .blocked
+        }
+        guard read() == before else {
             _ = save(previous)
             return .blocked
         }

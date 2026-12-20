@@ -18,6 +18,7 @@ struct MenuControls {
     let canSearch: Bool
     let muteMac: Bool
     let audioStatus: String?
+    let showRemute: Bool
     let restoreTitle: String?
     let showSoundSettings: Bool
     let tvAudio: TVAudio.State?
@@ -46,6 +47,7 @@ final class ControlWindow: NSObject, NSWindowDelegate {
     private let discover: NSButton
     private let enterIP: NSButton
     private let muteMac: NSButton
+    private let remute: NSButton
     private let restore: NSButton
     private let soundSettings: NSButton
     private let tvVolume: TVVolumeView
@@ -68,6 +70,7 @@ final class ControlWindow: NSObject, NSWindowDelegate {
         enterIP = NSButton(title: "Ввести IP…", target: target, action: #selector(MenuBarApp.enterIP))
         muteMac = NSButton(checkboxWithTitle: "Глушить звук Mac во время трансляции", target: target,
                            action: #selector(MenuBarApp.toggleMuteMac))
+        remute = NSButton(title: "Заглушить снова", target: target, action: #selector(MenuBarApp.remuteMac))
         restore = NSButton(title: "Вернуть звук Mac", target: target, action: #selector(MenuBarApp.restoreMacSound))
         soundSettings = NSButton(title: "Открыть настройки звука", target: target, action: #selector(MenuBarApp.openSoundSettings))
         tvVolume = TVVolumeView(target: target)
@@ -109,7 +112,7 @@ final class ControlWindow: NSObject, NSWindowDelegate {
             status, row([interactive, kino, stop, reconnect]),
             row([NSTextField(labelWithString: "Режим:"), mode]),
             row([NSTextField(labelWithString: "Телевизор:"), television, discover, enterIP]),
-            muteMac, audioStatus, restore, soundSettings, tvVolume, mediaKeys, mediaKeyHint,
+            muteMac, audioStatus, remute, restore, soundSettings, tvVolume, mediaKeys, mediaKeyHint,
             row([log, report, reports]), row([login, repairDock, quit]), restartDock
         ])
         ready.orientation = .vertical
@@ -173,6 +176,8 @@ final class ControlWindow: NSObject, NSWindowDelegate {
         muteMac.isEnabled = !state.quitting
         audioStatus.stringValue = state.audioStatus ?? ""
         audioStatus.isHidden = state.audioStatus == nil
+        remute.isHidden = !state.showRemute
+        remute.isEnabled = !state.quitting
         restore.title = state.restoreTitle ?? "Вернуть звук Mac"
         restore.isHidden = state.restoreTitle == nil
         soundSettings.isHidden = !state.showSoundSettings

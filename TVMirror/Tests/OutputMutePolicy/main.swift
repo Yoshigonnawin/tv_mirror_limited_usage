@@ -28,6 +28,20 @@ precondition(Policy.silence(zeroed, canMute: false, writableVolumes: [1, 2]) == 
 precondition(Policy.restoration(volumeLease, current: zeroed) == .restore([.volume(1, 0.3), .volume(2, 0.5)]))
 precondition(Policy.restoration(volumeLease, current: intermediate) == .leaveAlone, "user raised one channel")
 precondition(Policy.restoration(volumeLease, current: Policy.Change.mute(true).applying(to: zeroed)) == .leaveAlone)
+precondition(original.isAudible && !appMuted.isAudible)
+precondition(!zeroed.isAudible && intermediate.isAudible, "one channel is enough to hear the Mac")
+precondition(Policy.departure(volumeLease, current: intermediate) == .userAudible)
+
+var overrides = Policy.SessionOverrides()
+overrides.record("speakers")
+overrides.record("headphones")
+overrides.remove("speakers")
+precondition(overrides.allowsMute("speakers") && !overrides.allowsMute("headphones"),
+             "explicit re-mute must not reset other devices")
+overrides.record("speakers")
+precondition(!overrides.allowsMute("speakers"), "another manual edit is protected again")
+overrides.reset()
+precondition(overrides.allowsMute("speakers") && overrides.allowsMute("headphones"))
 
 let master = Policy.Snapshot(muted: false, volumes: [0: 0.25])
 let masterFallback = Policy.silence(master, canMute: false, writableVolumes: [0])
