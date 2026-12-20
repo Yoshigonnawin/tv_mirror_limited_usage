@@ -5,7 +5,7 @@ enum HeadlessInstall {
     static func install(staged: String, destination: String) throws {
         guard staged.hasPrefix("/"), staged.hasSuffix(".app"),
               destination.hasPrefix("/"), destination.hasSuffix(".app"), staged != destination,
-              isHeadless(staged, allowLegacy: false)
+              let variant = variant(of: staged, allowLegacy: false)
         else { throw Failure("Invalid staged TVMirror headless bundle or destination.") }
         let lockPath = destination + ".install.lock"
         let lock = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
@@ -20,7 +20,7 @@ enum HeadlessInstall {
             try renameBundle(staged, destination, flags: UInt32(RENAME_EXCL))
             return
         }
-        guard info.st_mode & S_IFMT == S_IFDIR, isHeadless(destination, allowLegacy: true) else {
+        guard info.st_mode & S_IFMT == S_IFDIR, Self.variant(of: destination, allowLegacy: true) == variant else {
             throw Failure("Refusing to replace a GUI, foreign bundle, or symbolic link: \(destination)")
         }
         let previous = destination + ".prev"
@@ -63,19 +63,23 @@ enum HeadlessInstall {
         }
     }
 
-    private static func isHeadless(_ bundle: String, allowLegacy: Bool) -> Bool {
+    private enum Variant { case headless, menu }
+
+    private static func variant(of bundle: String, allowLegacy: Bool) -> Variant? {
         let plist = URL(fileURLWithPath: bundle).appendingPathComponent("Contents/Info.plist")
         guard let data = try? Data(contentsOf: plist),
               let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              values["CFBundleIdentifier"] as? String == "local.tvmirror.app",
               values["CFBundleExecutable"] as? String == "TVMirror"
-        else { return false }
-        if values["TVMirrorHeadless"] as? Bool == true { return true }
+        else { return nil }
+        if values["CFBundleIdentifier"] as? String == "local.tvmirror.menu",
+           values["TVMirrorMenu"] as? Bool == true, values["LSUIElement"] as? Bool == true { return .menu }
+        guard values["CFBundleIdentifier"] as? String == "local.tvmirror.app" else { return nil }
+        if values["TVMirrorHeadless"] as? Bool == true { return .headless }
         // Old headless bundles share the GUI identifier. Verify the actual stub, not just the directory name.
         let executable = URL(fileURLWithPath: bundle).appendingPathComponent("Contents/MacOS/TVMirror")
         let stub = Data("This build has no GUI. Use --headless or --discover.".utf8)
         return allowLegacy && values[ProcessIdentity.supportKey] == nil &&
-            (try? Data(contentsOf: executable, options: .mappedIfSafe).range(of: stub)) != nil
+            (try? Data(contentsOf: executable, options: .mappedIfSafe).range(of: stub)) != nil ? .headless : nil
     }
 
     private static func renameBundle(_ from: String, _ to: String, flags: UInt32) throws {

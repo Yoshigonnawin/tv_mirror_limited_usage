@@ -7,12 +7,12 @@ usage() {
 }
 
 [[ $# -le 2 ]] || usage
-preset="${1-kino}"
+preset="${1-interactive}"
 mode="${2-extend}"
 args=(--headless --height 1080 --fps 60 --pad-kbps 8000)
 case "$preset" in
   kino) args+=(--target 1.5) ;;
-  interactive) args+=(--catchup --target 0.8 --catch-rate 0.85) ;;
+  interactive) args+=(--catchup --target 1.0 --catch-rate 0.85) ;;
   *) usage ;;
 esac
 case "$mode" in
@@ -37,12 +37,15 @@ if [[ -z "$tv" && -e tv.conf ]]; then
     { sub(/#.*/, ""); sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
     !length { next }
     /^TV_IP[[:space:]]*=/ && !seen {
-      sub(/^TV_IP[[:space:]]*=[[:space:]]*/, ""); ip = $0; seen = 1; next
+      sub(/^TV_IP[[:space:]]*=[[:space:]]*/, "")
+    }
+    /^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$/ && !seen {
+      ip = $0; seen = 1; next
     }
     { bad = 1 }
     END { if (bad) exit 1; if (seen) print ip }
   ' tv.conf)"; then
-    echo 'Не удалось прочитать tv.conf: ожидается одна строка TV_IP=адрес (см. tv.conf.example).' >&2
+    echo 'Не удалось прочитать tv.conf: ожидается одна строка с IPv4 или TV_IP=адрес (см. tv.conf.example).' >&2
     exit 2
   fi
 fi

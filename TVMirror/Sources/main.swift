@@ -14,7 +14,7 @@ if args.contains("--help") || args.contains("-h") {
       TVMirror --discover
       TVMirror --check-stream-lock [hold-seconds]
       TVMirror --headless --tv <private IPv4> [--extend] [--height 1080] [--fps 60]
-               [--pad-kbps 8000] [--catchup --target 0.8 --catch-rate 0.85]
+               [--pad-kbps 8000] [--catchup --target 1.0 --catch-rate 0.85]
       TVMirror --headless --test-pattern [--port 8090] [--no-audio] [--duration 20]
 
     --extend creates a second display; without it TVMirror mirrors the Mac screen.
@@ -53,8 +53,12 @@ if args.contains("--help") || args.contains("-h") {
 } else if args.contains("--headless") || args.contains("--discover") {
     Headless.run(args)
 } else {
+    #if TVMIRROR_MENUBAR
+    MainActor.assumeIsolated { MenuBarApp.run() }
+    #else
     SessionLock.require()
     TVMirrorApp.main()
+    #endif
 }
 
 enum Headless {
@@ -194,8 +198,13 @@ enum Headless {
                 }
                 activeTV = tv
                 let path = server.authorize(host: tv.ip)
-                guard await playWithRetry(tv, url: "http://\(me):\(server.port)\(path)") else {
-                    if !Task.isCancelled { shutdown.request(1) }
+                do {
+                    try await DLNA.playWithRetry(tv, url: "http://\(me):\(server.port)\(path)")
+                } catch {
+                    if !Task.isCancelled {
+                        log("DLNA: \(error.localizedDescription) Stopping capture.")
+                        shutdown.request(1)
+                    }
                     return
                 }
                 guard !Task.isCancelled else { return }
@@ -223,41 +232,19 @@ enum Headless {
         }
         stat.resume()
     }
-
-    private static func playWithRetry(_ tv: TV, url: String) async -> Bool {
-        for attempt in 1...3 {
-            do {
-                try await DLNA.play(tv, url: url)
-                return true
-            } catch {
-                guard !Task.isCancelled else { return false }
-                log("DLNA Play attempt \(attempt)/3 failed: \(error.localizedDescription)")
-                if attempt < 3 {
-                    do { try await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000) } catch { return false }
-                }
-                // A lost SOAP response doesn't prove Play failed. Never send a retry's Stop
-                // if the renderer confirms it is already playing this exact stream.
-                if await DLNA.isPlaying(tv, uri: url) {
-                    log("DLNA: playback of this session was confirmed after a SOAP error")
-                    return true
-                }
-                guard !Task.isCancelled else { return false }
-            }
-        }
-        log("DLNA: 3 SOAP attempts failed and playback of this session could not be confirmed. Stopping capture.")
-        return false
-    }
 }
 
 /// Watch signals and the shutdown deadline off the main queue, even if capture or display teardown stalls.
-private final class Shutdown {
+final class Shutdown {
     private let queue = DispatchQueue(label: "tvmirror.shutdown", qos: .userInitiated)
     private let cleanup: @MainActor (Int32) -> Void
+    private let onForcedExit: (Int32) -> Void
     private var sources: [Int32: DispatchSourceSignal] = [:]
     private var signalSeen = false
     private var started = false
 
-    init(cleanup: @escaping @MainActor (Int32) -> Void) {
+    init(onForcedExit: @escaping (Int32) -> Void = { _ in }, cleanup: @escaping @MainActor (Int32) -> Void) {
+        self.onForcedExit = onForcedExit
         self.cleanup = cleanup
     }
 
@@ -267,7 +254,7 @@ private final class Shutdown {
                 signal(number, SIG_IGN)
                 let source = DispatchSource.makeSignalSource(signal: number, queue: queue)
                 source.setEventHandler {
-                    if self.signalSeen || (self.sources[number]?.data ?? 0) > 1 { _exit(128 + number) }
+                    if self.signalSeen || (self.sources[number]?.data ?? 0) > 1 { self.forceExit(128 + number) }
                     self.signalSeen = true
                     self.begin(0)
                 }
@@ -284,7 +271,14 @@ private final class Shutdown {
     private func begin(_ code: Int32) {
         guard !started else { return }
         started = true
-        queue.asyncAfter(deadline: .now() + 8) { _exit(124) }
+        queue.asyncAfter(deadline: .now() + 8) { self.forceExit(124) }
         DispatchQueue.main.async { self.cleanup(code) }
+    }
+
+    private func forceExit(_ code: Int32) -> Never {
+        // Even the best-effort notice must not hold the locks if storage stalls.
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(250)) { _exit(code) }
+        onForcedExit(code)
+        _exit(code)
     }
 }

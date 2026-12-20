@@ -41,6 +41,8 @@ final class Engine {
     private(set) var width = 0
     private(set) var height = 0
     var onStopped: ((String) -> Void)?
+    // Called on the main actor after capture stops, while the display still exists.
+    var onVirtualDisplayWillClose: (@MainActor (CGDirectDisplayID) -> Void)?
 
     private var capture: ScreenCapture?
     private var virtualDisplay: VirtualDisplay?
@@ -61,6 +63,7 @@ final class Engine {
     private let encodeQueue = DispatchQueue(label: "tvmirror.encode", qos: .userInteractive)
     private let lock = NSLock()
     private var latest: CVPixelBuffer?
+    private var loggedFirstIDR = false
     private var nextIndex: Int64 = -1
     private var forceKey = false
     private var lastForcedKey = 0.0
@@ -73,6 +76,11 @@ final class Engine {
     private var statFrames = 0, statBytes = 0, statCaptured = 0, statEncodeMs = 0.0
     private(set) var fpsOut = 0.0, kbpsOut = 0.0, capturedFps = 0.0, encodeMs = 0.0
     private var statT = 0.0
+
+    func streamStatistics() -> (fps: Double, kbps: Double) {
+        lock.lock(); defer { lock.unlock() }
+        return (fpsOut, kbpsOut)
+    }
 
     /// MPEG-TS timestamp offset from PCR: how much time the TV has to decode.
     private let tsDelay = 0.15
@@ -148,9 +156,16 @@ final class Engine {
             displayID = vd.displayID
         }
         try Task.checkCancellation()
-        let display = cfg.testPattern ? nil : try await ScreenCapture.display(id: displayID, waitFor: cfg.extend ? 4 : 0)
+        let display = cfg.testPattern ? nil : try await ScreenCapture.display(id: displayID, waitFor: cfg.extend ? 4 : 2)
         try Task.checkCancellation()
-        if let display {
+        var destinationRect: CGRect?
+        if let display, !cfg.extend {
+            guard let geometry = ScreenCapture.mirrorGeometry(sourceWidth: display.width, sourceHeight: display.height,
+                                                             targetHeight: cfg.height, targetWidth: cfg.width) else {
+                throw ScreenCapture.NoDisplay()
+            }
+            (width, height, destinationRect) = geometry
+        } else if let display {
             (width, height) = ScreenCapture.outputSize(for: display, height: cfg.height)
         } else {
             height = cfg.height
@@ -189,7 +204,8 @@ final class Engine {
                 }
             }
             capture = c
-            try await c.start(display: display, width: width, height: height, fps: cfg.fps, audioQueue: a?.queue)
+            try await c.start(display: display, width: width, height: height, destinationRect: destinationRect,
+                              fps: cfg.fps, audioQueue: a?.queue)
             try Task.checkCancellation()
         } else {
             let p = TestPattern(width: width, height: height, fps: cfg.fps)
@@ -215,6 +231,7 @@ final class Engine {
         clockWall = t0; clockMedia = 0; rate = 1
         nextIndex = -1
         latest = nil
+        loggedFirstIDR = false
         forceKey = true
         pendingAudio = []
         statT = t0
@@ -243,7 +260,10 @@ final class Engine {
             stopEncoding()
             await capture?.stop()
             capture = nil
-            virtualDisplay?.close()
+            if let virtualDisplay {
+                onVirtualDisplayWillClose?(virtualDisplay.displayID)
+                virtualDisplay.close()
+            }
             virtualDisplay = nil
             stopTask = nil
             log("streaming stopped")
@@ -278,9 +298,14 @@ final class Engine {
 
     private func setLatest(_ pb: CVPixelBuffer) {
         lock.lock()
+        guard running else { lock.unlock(); return }
+        let first = latest == nil
         latest = pb
         statCaptured += 1
         lock.unlock()
+        if first {
+            log("capture: first frame \(CVPixelBufferGetWidth(pb))×\(CVPixelBufferGetHeight(pb)), pixel format \(CVPixelBufferGetPixelFormatType(pb))")
+        }
     }
 
     private func startTimers() {
@@ -337,8 +362,13 @@ final class Engine {
         lock.lock()
         guard running, let v = video, let ts else { lock.unlock(); return }
         statFrames += 1; statBytes += o.avcc.count; statEncodeMs += o.encodeMs
+        let firstIDR = !loggedFirstIDR && o.containsIDR
+        if firstIDR { loggedFirstIDR = true }
         let fps = UInt64(config.fps)
         lock.unlock()
+        if firstIDR {
+            log("H.264: first IDR at frame \(o.index), \(o.avcc.count) bytes, SPS \(v.sps.count), PPS \(v.pps.count)")
+        }
         guard server.wantsTS else { return }
 
         let ticks = UInt64(o.index) * 90000 / fps          // MPEG-TS clock: 90 kHz

@@ -14,7 +14,27 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     struct NoDisplay: LocalizedError { var errorDescription: String? { tr("no display found to capture", "не найден экран для захвата") } }
 
-    /// Output size keeping the screen's aspect ratio. MSE on a 2017 TV handles H.264 up to 1920×1080 at most.
+    /// Keep a standard H.264 canvas on the TV even for taller Mac screens. An explicit
+    /// diagnostic width overrides the default 16:9 canvas and its 1080p ceiling.
+    static func mirrorGeometry(sourceWidth: Int, sourceHeight: Int, targetHeight: Int, targetWidth: Int? = nil)
+        -> (width: Int, height: Int, destinationRect: CGRect)? {
+        guard sourceWidth > 0, sourceHeight > 0, targetHeight >= 2 else { return nil }
+        let height = (targetWidth == nil ? min(targetHeight, 1080) : targetHeight) & ~1
+        let width = (targetWidth ?? Int((Double(height) * 16 / 9 / 2).rounded()) * 2) & ~1
+        guard width >= 2 else { return nil }
+
+        let scale = min(Double(width) / Double(sourceWidth), Double(height) / Double(sourceHeight))
+        // Keep both edges of the picture on the NV12 chroma grid, with equal black bars.
+        func inset(_ canvas: Int, _ source: Int) -> Int {
+            let margin = (Double(canvas) - Double(source) * scale) / 2
+            let maxInset = ((canvas - 2) / 2) & ~1
+            return min(maxInset, Int((margin / 2).rounded()) * 2)
+        }
+        let x = inset(width, sourceWidth), y = inset(height, sourceHeight)
+        return (width, height, CGRect(x: x, y: y, width: width - 2 * x, height: height - 2 * y))
+    }
+
+    /// Extended display: keep the display aspect ratio within the TV's 1920-pixel limit.
     static func outputSize(for display: SCDisplay, height target: Int) -> (Int, Int) {
         let aspect = Double(display.width) / Double(max(display.height, 1))
         var h = target
@@ -26,29 +46,34 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         return (w, h)
     }
 
-    /// `waitFor` — wait until this particular display shows up (SCK doesn't see a new virtual monitor right away).
-    static func display(id: CGDirectDisplayID?, waitFor: Double = 0) async throws -> SCDisplay {
+    /// SCK can lag display changes. Wait for the requested or main display rather
+    /// than capturing whichever screen happened to become visible first.
+    static func display(id: CGDirectDisplayID?, waitFor: Double) async throws -> SCDisplay {
         let deadline = now() + waitFor
-        while waitFor > 0, let id {
+        while true {
+            try Task.checkCancellation()
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            if let d = content.displays.first(where: { $0.displayID == id }) { return d }
-            if now() > deadline { throw NoDisplay() }
-            try await Task.sleep(nanoseconds: 150_000_000)
+            let wanted = id ?? CGMainDisplayID()
+            if let d = content.displays.first(where: { $0.displayID == wanted && $0.width > 0 && $0.height > 0 }) {
+                return d
+            }
+            let remaining = deadline - now()
+            guard remaining > 0 else { throw NoDisplay() }
+            try await Task.sleep(for: .seconds(min(0.15, remaining)))
         }
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        if let id, let d = content.displays.first(where: { $0.displayID == id }) { return d }
-        let main = CGMainDisplayID()
-        guard let d = content.displays.first(where: { $0.displayID == main }) ?? content.displays.first else {
-            throw NoDisplay()
-        }
-        return d
     }
 
-    func start(display: SCDisplay, width: Int, height: Int, fps: Int, audioQueue: DispatchQueue?) async throws {
+    func start(display: SCDisplay, width: Int, height: Int, destinationRect: CGRect?,
+               fps: Int, audioQueue: DispatchQueue?) async throws {
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let cfg = SCStreamConfiguration()
         cfg.width = width
         cfg.height = height
+        if let destinationRect {
+            cfg.destinationRect = destinationRect
+            cfg.scalesToFit = true
+            cfg.backgroundColor = .black
+        }
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
@@ -66,7 +91,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         if let audioQueue { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }
         stream = s
         try await s.startCapture()
-        log("capture: display \(display.displayID) \(display.width)×\(display.height) → \(width)×\(height), audio: \(audioQueue != nil ? "yes" : "no")")
+        let fit = destinationRect.map { ", destination \($0)" } ?? ""
+        log("capture: display \(display.displayID) \(display.width)×\(display.height) → \(width)×\(height)\(fit), audio: \(audioQueue != nil ? "yes" : "no")")
     }
 
     func stop() async {

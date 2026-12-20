@@ -25,7 +25,8 @@ final class Log {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         // TVMIRROR_LOG — a separate log file (for test instances, so they don't overwrite the app's log)
         fileURL = ProcessInfo.processInfo.environment["TVMIRROR_LOG"].map { URL(fileURLWithPath: $0) }
-            ?? dir.appendingPathComponent("TVMirror.log")
+            ?? dir.appendingPathComponent(Bundle.main.object(forInfoDictionaryKey: "TVMirrorMenu") as? Bool == true
+                                          ? "TVMirrorMenu.log" : "TVMirror.log")
         FileManager.default.createFile(atPath: fileURL.path, contents: nil)
         handle = try? FileHandle(forWritingTo: fileURL)
     }
@@ -82,6 +83,58 @@ enum Redact {
     }()
     private static let ipv4 = try! NSRegularExpression(pattern: #"(?<![0-9.])([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(?![0-9.])"#)
     private static let token = try! NSRegularExpression(pattern: #"/screen-[0-9a-f]{32}\.ts"#)
+    private static let reportURL = try! NSRegularExpression(pattern: #"(?i)\b[a-z][a-z0-9+.-]*://[^\s<>"']+"#)
+    private static let reportHome = try! NSRegularExpression(pattern: #"(?i)/(?:Users|home)/[^/\s<>"']+"#)
+    private static let reportLocalHost = try! NSRegularExpression(pattern: #"(?i)\b[\p{L}0-9_-]+(?:\.[\p{L}0-9_-]+)*\.local\b"#)
+    private static let percentEscapes = try! NSRegularExpression(pattern: #"(?i)(?:%[0-9a-f]{2})+"#)
+    private static let reportIPv6 = try! NSRegularExpression(
+        pattern: #"(?i)(?<![\p{L}0-9:])(?:[0-9a-f]{0,4}:){2,7}(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-f]{0,4})(?:%[a-z0-9_.-]+)?(?![\p{L}0-9:])"#)
+    private static let reportIPv4 = try! NSRegularExpression(pattern: #"(?i)(?<![0-9.])(?:[0-9]{1,3}|x)(?:\.(?:[0-9]{1,3}|x)){3}(?![0-9.])"#)
+    private static let diagnosticPath = try! NSRegularExpression(
+        pattern: #"(?i)\bfile:|(?<![\p{L}\p{N}_])(?:~|\.{1,2})?/(?=[^\r\n<>])|\b[a-z_][a-z0-9._-]*/[^\s<>/]+"#)
+    private static let logTimestamp = try! NSRegularExpression(pattern: #"^\d{2}:\d{2}:\d{2}(?:\.\d{3})? "#)
+
+    /// Localized errors may contain unquoted paths with spaces. Omit the entire
+    /// diagnostic field instead of guessing where a path stops; preserve log time.
+    static func diagnostic(_ message: String, identifiers: [String]) -> String {
+        let withoutURLs = replace(reportURL, in: message) { parts in
+            // Keep a marker for file URLs: their unquoted tail may still be a path.
+            parts[0].lowercased().hasPrefix("file:") ? "file:" : "<URL>"
+        }
+        let text = replace(percentEscapes, in: withoutURLs) { $0[0].removingPercentEncoding ?? $0[0] }
+        let sanitized = replace(reportURL, in: text) { $0[0].lowercased().hasPrefix("file:") ? "file:" : "<URL>" }
+        let range = NSRange(sanitized.startIndex..., in: sanitized)
+        if diagnosticPath.firstMatch(in: sanitized, range: range) != nil {
+            let time = logTimestamp.firstMatch(in: sanitized, range: range)
+                .flatMap { Range($0.range, in: sanitized) }.map { String(sanitized[$0]) } ?? ""
+            return time + "<диагностика скрыта: путь>"
+        }
+        return report(sanitized, identifiers: identifiers)
+    }
+
+    /// Export stricter than the live log: even loopback IPs and masked LAN suffixes are removed.
+    static func report(_ message: String, identifiers: [String]) -> String {
+        // Decode valid fragments even if another percent sign is literal (e.g. an IPv6 scope).
+        var s = replace(percentEscapes, in: message) { $0[0].removingPercentEncoding ?? $0[0] }
+        s = replace(reportURL, in: s) { _ in "<URL>" }
+        let known = Set((identifiers + [NSUserName(), NSFullUserName()]).map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty })
+        for value in known.sorted(by: { $0.count > $1.count }) {
+            let pattern = "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: value) + "(?![\\p{L}\\p{N}])"
+            if let re = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
+                s = replace(re, in: s) { _ in "<device>" }
+            }
+        }
+        s = replace(reportHome, in: s) { _ in "~" }
+        s = replace(reportLocalHost, in: s) { _ in "<host>" }
+        s = replace(reportIPv6, in: s) { matches in
+            let address = matches[0].split(separator: "%", maxSplits: 1)[0]
+            var parsed = in6_addr()
+            return inet_pton(AF_INET6, String(address), &parsed) == 1 ? "<IP>" : matches[0]
+        }
+        return replace(reportIPv4, in: line(s)) { _ in "<IP>" }
+    }
 
     static func line(_ msg: String) -> String {
         var s = msg
@@ -145,6 +198,7 @@ struct LANInterface {
     let name: String
     let addr: in_addr
     let ip: String
+    let mask: UInt32
 }
 
 func ipString(_ a: in_addr) -> String {
@@ -180,7 +234,9 @@ func lanInterfaces() -> [LANInterface] {
         let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
         let ip = ipString(sin.sin_addr)
         guard isPrivateIPv4(ip) else { continue }
-        res.append(LANInterface(name: name, addr: sin.sin_addr, ip: ip))
+        guard let netmask = ifa.ifa_netmask else { continue }
+        let mask = netmask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+        res.append(LANInterface(name: name, addr: sin.sin_addr, ip: ip, mask: mask))
     }
     return res.sorted { a, b in a.name == "en0" && b.name != "en0" }
 }
@@ -196,8 +252,15 @@ func sockaddrIn(_ ip: String, _ port: UInt16) -> sockaddr_in {
 
 /// The Mac's address that can see the given host (so the TV can reach us).
 func localIP(toward host: String) -> String? {
+    guard isPrivateIPv4(host) else { return nil }
+    let interfaces = lanInterfaces()
+    let destination = sockaddrIn(host, 9).sin_addr.s_addr
+    // If a VPN intercepts the socket route, use a directly connected LAN subnet,
+    // not an arbitrary en0 address. Prefer the most specific matching subnet.
+    let direct = interfaces.filter { $0.mask != 0 && ($0.addr.s_addr & $0.mask) == (destination & $0.mask) }
+        .max { $0.mask.nonzeroBitCount < $1.mask.nonzeroBitCount }
     let fd = socket(AF_INET, SOCK_DGRAM, 0)
-    guard fd >= 0 else { return nil }
+    guard fd >= 0 else { return direct?.ip }
     defer { close(fd) }
     var dst = sockaddrIn(host, 9)
     let ok = withUnsafePointer(to: &dst) {
@@ -205,16 +268,15 @@ func localIP(toward host: String) -> String? {
             connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
         }
     }
-    guard ok else { return lanInterfaces().first?.ip }
+    guard ok else { return direct?.ip }
     var me = sockaddr_in()
     var len = socklen_t(MemoryLayout<sockaddr_in>.size)
     let got = withUnsafeMutablePointer(to: &me) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) == 0 }
     }
-    guard got else { return nil }
+    guard got else { return direct?.ip }
     let ip = ipString(me.sin_addr)
-    // If the route goes into a VPN tunnel, use the Wi-Fi address.
-    return isPrivateIPv4(ip) ? ip : (lanInterfaces().first?.ip ?? ip)
+    return interfaces.contains(where: { $0.ip == ip }) ? ip : direct?.ip
 }
 
 /// URLSession without the system proxy: VPN clients like to set an HTTP proxy,
