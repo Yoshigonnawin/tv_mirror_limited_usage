@@ -48,11 +48,48 @@ for time in [104.0, 109.0, 115.0] {
 }
 precondition(policy.state == .manual(.attemptsExhausted) && policy.next(now: 140) == nil)
 policy.clientChanged(now: 141, hasClient: true)
-precondition(policy.state == .manual(.attemptsExhausted))
+policy.renderer(.playingOurURI, now: 142, hasClient: true)
+precondition(policy.state == .manual(.attemptsExhausted) && !policy.shouldMuteMac)
 
 let own = "our-stream", foreign = "another-source"
+let transitioning = ReconnectPolicy.Remote(state: "TRANSITIONING", currentURI: own, ourURI: own)
+let playing = ReconnectPolicy.Remote(state: "PLAYING", currentURI: own, ourURI: own)
+var reopened = ReconnectPolicy()
+reopened.begin(now: 0, hasClient: true)
+reopened.clientChanged(now: 5.9, hasClient: false)
+reopened.clientChanged(now: 7.18, hasClient: true)
+reopened.clientChanged(now: 8.15, hasClient: true) // MenuStream repeats the client snapshot on every poll.
+reopened.renderer(transitioning, now: 8.15, hasClient: true)
+precondition(reopened.state == .connected && !reopened.shouldMuteMac)
+var stalled = reopened
+reopened.renderer(playing, now: 9.30, hasClient: true)
+precondition(reopened.shouldMuteMac && reopened.attempts == 0 && reopened.next(now: 10) == nil)
+print("GET at 7.18 s → TRANSITIONING at 8.15 s → own PLAYING at 9.30 s: no retry or premature timeout")
+
+for t in [10.0, 12.0, 15.17] {
+    stalled.clientChanged(now: t, hasClient: true)
+    stalled.renderer(transitioning, now: t, hasClient: true)
+    precondition(stalled.state == .connected && !stalled.shouldMuteMac)
+}
+precondition(stalled.next(now: 15.19) == nil && stalled.state == .manual(.noConfirmation))
+stalled.clientChanged(now: 16, hasClient: true)
+stalled.renderer(transitioning, now: 16, hasClient: true)
+stalled.renderer(playing, now: 17, hasClient: false)
+precondition(stalled.state == .manual(.noConfirmation) && !stalled.shouldMuteMac)
+var late = stalled
+late.renderer(playing, now: 18, hasClient: true)
+precondition(late.shouldMuteMac && late.next(now: 25.9) == nil && late.attempts == 0)
+late.renderer(.unavailable, now: 26, hasClient: true)
+precondition(late.state == .manual(.noConfirmation) && !late.shouldMuteMac)
+print("Polls do not renew the GET deadline; late own PLAYING + client restores playback without Play")
+
 for (state, uri) in [("STOPPED", own), ("PAUSED_PLAYBACK", own), ("PLAYING", foreign), ("TRANSITIONING", foreign)] {
     let remote = ReconnectPolicy.Remote(state: state, currentURI: uri, ourURI: own)
+    var changed = stalled
+    changed.renderer(remote, now: 18, hasClient: true)
+    changed.renderer(playing, now: 19, hasClient: true)
+    precondition(changed.state == .manual(.otherSource) && !changed.shouldMuteMac && changed.next(now: 20) == nil)
+
     var playback = ReconnectPolicy()
     playback.begin(now: 0, hasClient: true)
     precondition(!playback.shouldMuteMac, "TCP alone is not playback")
@@ -106,9 +143,11 @@ for delay in [4.0, 6.0] {
 var expired = awaitingManualPlay()
 expired.renderer(.playingOurURI, now: 20, hasClient: false)
 precondition(expired.next(now: 21) == nil && expired.state == .manual(.noConfirmation))
+expired.clientChanged(now: 21.5, hasClient: true)
+precondition(!expired.shouldMuteMac)
 expired.renderer(.playingOurURI, now: 22, hasClient: true)
-precondition(!expired.shouldMuteMac && expired.next(now: 23) == nil)
-print("Manual Play: immediate GET + own PLAYING after 4–6 s → connected and mute, no new Play; 10 s timeout latches manual")
+precondition(expired.shouldMuteMac && expired.next(now: 23) == nil)
+print("Manual Play: one command, 10 s wait; late confirmation is passive and requires own PLAYING + client")
 
 var flapping = ReconnectPolicy()
 flapping.begin(now: 0, hasClient: false)
@@ -123,6 +162,21 @@ for time in [4.0, 13.0, 23.0] {
 }
 precondition(flapping.state == .manual(.attemptsExhausted))
 print("4–5 s HTTP flaps with little RelTime progress: budget not reset")
+
+var delayed = ReconnectPolicy()
+delayed.begin(now: 0, hasClient: false)
+for time in [4.0, 19.0, 34.0] {
+    let attempt = delayed.next(now: time)!
+    delayed.clientChanged(now: time + 0.1, hasClient: true)
+    precondition(!delayed.isCurrent(attempt))
+    delayed.renderer(transitioning, now: time + 9, hasClient: true)
+    precondition(delayed.state == .manual(.noConfirmation))
+    delayed.renderer(playing, now: time + 10, hasClient: true)
+    precondition(delayed.shouldMuteMac)
+    delayed.clientChanged(now: time + 10.5, hasClient: false)
+}
+precondition(delayed.attempts == 3 && delayed.state == .manual(.attemptsExhausted) && delayed.next(now: 55) == nil)
+print("Passive recovery preserves the per-drop attempt limit")
 
 var limited = ReconnectPolicy()
 limited.begin(now: 100, hasClient: false)
@@ -139,4 +193,6 @@ for time in [104.0, 124.0, 144.0, 164.0, 184.0] {
     limited.clientChanged(now: time + 15, hasClient: false)
 }
 precondition(limited.next(now: 204) == nil && limited.state == .manual(.attemptsExhausted))
+limited.renderer(playing, now: 205, hasClient: true)
+precondition(limited.state == .manual(.attemptsExhausted) && !limited.shouldMuteMac)
 print("Rolling budget: sixth auto-reconnect within five minutes refused despite five stable intervals")

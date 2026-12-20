@@ -37,7 +37,7 @@ struct ReconnectPolicy {
     private var explicit = false
     private var recentAttempts: [Double] = []
     private var graceUntil = 0.0
-    private var lastPlayingAt = 0.0
+    private var transportDeadline = 0.0
     private var otherSince: Double?
     private var playbackConfirmed = false
     private var progress: (firstTime: Double, first: Double, lastTime: Double, last: Double, advancedAt: Double)?
@@ -59,7 +59,9 @@ struct ReconnectPolicy {
         if case .awaitingManualConfirmation = state { return } // A GET alone cannot confirm Play.
         if hasClient, state != .connected {
             generation += 1
-            explicit = false
+            // Only a new GET gets a fresh confirmation budget. The monitor also calls
+            // clientChanged(true) on every poll; those must not extend the deadline.
+            transportDeadline = now + Self.transportTimeout
             state = .connected
         } else if !hasClient, state == .connected {
             generation += 1
@@ -78,7 +80,7 @@ struct ReconnectPolicy {
 
     private mutating func resetObservation(now: Double) {
         graceUntil = now + Self.grace
-        lastPlayingAt = now
+        transportDeadline = now + Self.transportTimeout
         otherSince = nil
         progress = nil
         playbackConfirmed = false
@@ -86,18 +88,24 @@ struct ReconnectPolicy {
 
     mutating func renderer(_ remote: Remote, now: Double, hasClient: Bool) {
         if state == .stopped || explicit { return }
-        if case .manual = state { return } // The remote or user must not be overridden by a new GET.
-        if case .awaitingManualConfirmation = state {
-            expireManualConfirmation(now: now)
-            guard case .awaitingManualConfirmation = state, remote == .playingOurURI, hasClient else { return }
-            state = .connected
+        expireConfirmation(now: now)
+        if case .manual(let reason) = state {
+            // A timeout can clear passively, never by issuing another Play. A remote
+            // stop/source change or an exhausted retry budget stays latched.
+            guard reason == .noConfirmation else { return }
+            if remote == .stoppedOrOtherSource { enterManual(.otherSource); return }
+            guard remote == .playingOurURI, hasClient else { return }
         }
         switch remote {
         case .playingOurURI:
             otherSince = nil
-            lastPlayingAt = now
-            if hasClient {
-                playbackConfirmed = state == .connected
+            guard hasClient else { return }
+            switch state {
+            case .connected, .awaitingManualConfirmation, .manual(.noConfirmation):
+                state = .connected
+                playbackConfirmed = true
+                transportDeadline = now + Self.transportTimeout
+            default: break
             }
         case .stoppedOrOtherSource:
             progress = nil
@@ -108,10 +116,6 @@ struct ReconnectPolicy {
         case .unavailable:
             otherSince = nil
             progress = nil
-        }
-        // A TCP connection can outlive a silent/offline TV or a stalled startup.
-        if state == .connected, now - lastPlayingAt >= Self.transportTimeout {
-            enterManual(.attemptsExhausted)
         }
     }
 
@@ -147,14 +151,18 @@ struct ReconnectPolicy {
         state = .scheduled(now)
     }
 
-    private mutating func expireManualConfirmation(now: Double) {
-        if case .awaitingManualConfirmation(let deadline) = state, now >= deadline {
-            enterManual(.noConfirmation)
+    private mutating func expireConfirmation(now: Double) {
+        switch state {
+        case .connected where now >= transportDeadline: break
+        case .awaitingManualConfirmation(let deadline) where now >= deadline: break
+        default: return
         }
+        // A stop observed just before expiry must not turn into a recoverable timeout.
+        enterManual(otherSince == nil ? .noConfirmation : .otherSource)
     }
 
     mutating func next(now: Double) -> Ticket? {
-        expireManualConfirmation(now: now)
+        expireConfirmation(now: now)
         guard case .scheduled(let deadline) = state, now >= deadline else { return nil }
         if !explicit {
             recentAttempts.removeAll { now - $0 >= Self.window }

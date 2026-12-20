@@ -10,6 +10,22 @@ final class VideoEncoder {
         let keyframe: Bool
         let index: Int64
         let encodeMs: Double
+
+        /// Check for an actual IDR slice, skipping any leading SEI/SPS/PPS units.
+        /// VideoToolbox supplies four-byte AVCC lengths, as in H264.annexB.
+        var containsIDR: Bool {
+            avcc.withUnsafeBytes { bytes in
+                var offset = 0
+                while offset + 4 < bytes.count {
+                    let length = Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian)
+                    offset += 4
+                    guard length > 0, length <= bytes.count - offset else { return false }
+                    if bytes[offset] & 0x1F == 5 { return true }
+                    offset += length
+                }
+                return false
+            }
+        }
     }
 
     let width: Int
@@ -20,6 +36,9 @@ final class VideoEncoder {
     private(set) var pps = Data()
     private(set) var lowLatency = false
     private var session: VTCompressionSession?
+    private enum Issue { case submission, callback, drop }
+    private let issueLock = NSLock()
+    private var lastIssueLog: [Issue: Double] = [:]
 
     struct Failure: LocalizedError {
         let status: OSStatus
@@ -85,17 +104,41 @@ final class VideoEncoder {
         log("H.264 encoder: \(width)×\(height) @\(fps), \(bitrate / 1000) kbit/s, low-latency: \(lowLatency ? "yes" : "no"), LTR: \(lowLatency && ltr ? "yes" : "no"), profile: \(profile)\(plainSPS ? ", plain SPS" : "")")
     }
 
+    // Submission and callbacks can run on different threads. A run of dropped
+    // frames shouldn't hide an encoder error or fill the log at 60 fps.
+    private func report(_ issue: Issue, _ message: @autoclosure () -> String) {
+        let shouldLog = issueLock.withLock {
+            let t = now()
+            if let last = lastIssueLog[issue], t - last < 5 { return false }
+            lastIssueLog[issue] = t
+            return true
+        }
+        if shouldLog { log("H.264: \(message())") }
+    }
+
     func encode(_ pb: CVPixelBuffer, index: Int64, forceKeyframe: Bool) {
         guard let session else { return }
         let pts = CMTime(value: index, timescale: CMTimeScale(fps))
         let props: CFDictionary? = forceKeyframe
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
         let submitted = now()
-        VTCompressionSessionEncodeFrame(session, imageBuffer: pb, presentationTimeStamp: pts,
-                                        duration: CMTime(value: 1, timescale: CMTimeScale(fps)),
-                                        frameProperties: props, infoFlagsOut: nil) { [weak self] status, flags, sb in
-            guard let self, status == noErr, let sb, !flags.contains(.frameDropped) else { return }
+        var info: VTEncodeInfoFlags = []
+        let result = VTCompressionSessionEncodeFrame(session, imageBuffer: pb, presentationTimeStamp: pts,
+                                                     duration: CMTime(value: 1, timescale: CMTimeScale(fps)),
+                                                     frameProperties: props, infoFlagsOut: &info) { [weak self] status, flags, sb in
+            guard let self else { return }
+            let dropped = flags.contains(.frameDropped)
+            guard status == noErr, !dropped, let sb else {
+                self.report(dropped && status == noErr ? .drop : .callback,
+                            "VT callback frame \(index): status=\(status), dropped=\(dropped), missing sample=\(sb == nil)")
+                return
+            }
             self.handle(sb, index: index, submitted: submitted)
+        }
+        if result != noErr {
+            report(.submission, "VTCompressionSessionEncodeFrame failed at frame \(index): status=\(result)")
+        } else if info.contains(.frameDropped) {
+            report(.drop, "VTCompressionSessionEncodeFrame dropped frame \(index) synchronously")
         }
     }
 
@@ -103,13 +146,19 @@ final class VideoEncoder {
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
         let key = !((attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false)
         if key, let fd = CMSampleBufferGetFormatDescription(sb) { readParameterSets(fd) }
-        guard let bb = CMSampleBufferGetDataBuffer(sb) else { return }
+        guard let bb = CMSampleBufferGetDataBuffer(sb), CMBlockBufferGetDataLength(bb) > 0 else {
+            report(.callback, "VT callback frame \(index): missing or empty data buffer")
+            return
+        }
         let len = CMBlockBufferGetDataLength(bb)
         var data = Data(count: len)
         let st = data.withUnsafeMutableBytes { raw in
             CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: len, destination: raw.baseAddress!)
         }
-        guard st == noErr else { return }
+        guard st == noErr else {
+            report(.callback, "VT callback frame \(index): CMBlockBufferCopyDataBytes status=\(st)")
+            return
+        }
         onOutput?(Output(avcc: data, keyframe: key, index: index, encodeMs: (now() - submitted) * 1000))
     }
 
