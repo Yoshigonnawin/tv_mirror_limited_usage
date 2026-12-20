@@ -18,7 +18,7 @@ struct MenuControls {
     let canSearch: Bool
     let muteMac: Bool
     let audioStatus: String?
-    let showRemute: Bool
+    let canRemute: Bool
     let restoreTitle: String?
     let showSoundSettings: Bool
     let tvAudio: TVAudio.State?
@@ -176,8 +176,8 @@ final class ControlWindow: NSObject, NSWindowDelegate {
         muteMac.isEnabled = !state.quitting
         audioStatus.stringValue = state.audioStatus ?? ""
         audioStatus.isHidden = state.audioStatus == nil
-        remute.isHidden = !state.showRemute
-        remute.isEnabled = !state.quitting
+        remute.isHidden = !state.canRemute
+        remute.isEnabled = state.canRemute && !state.quitting
         restore.title = state.restoreTitle ?? "Вернуть звук Mac"
         restore.isHidden = state.restoreTitle == nil
         soundSettings.isHidden = !state.showSoundSettings

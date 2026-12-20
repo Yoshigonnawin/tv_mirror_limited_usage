@@ -239,7 +239,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             canReconnect: stream.canReconnect && !quitting, extend: extend,
                             televisions: choices, selectedIP: selectedIP, searching: discoverTask != nil,
                             canSearch: discoverTask == nil && !quitting, muteMac: muteMac,
-                            audioStatus: audio.status.title, showRemute: audio.status == .muteLost,
+                            audioStatus: audio.status.title, canRemute: audio.canRemute,
                             restoreTitle: audio.hasJournal && audio.status != .manualUnmute
                                 ? (audio.status == .needsAttention ? "Вернуть звук Mac — Повторить" : "Вернуть звук Mac") : nil,
                             showSoundSettings: audio.status == .manualUnmute,
@@ -302,7 +302,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.isEnabled = false
             menu.addItem(item)
         }
-        if state.showRemute {
+        if state.canRemute {
             add(menu, "Заглушить снова", #selector(remuteMac), enabled: !state.quitting)
         }
         if let title = state.restoreTitle {
@@ -447,7 +447,7 @@ final class MenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func remuteMac() {
-        guard !quitting, stream.outputMute.status == .muteLost else { return }
+        guard !quitting, stream.outputMute.canRemute else { return }
         record("Заглушить снова", "Запрошено повторное глушение Mac")
         stream.outputMute.remute()
         updateStatus()

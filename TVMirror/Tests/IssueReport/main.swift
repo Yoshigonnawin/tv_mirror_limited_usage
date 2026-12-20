@@ -8,12 +8,13 @@ let comment = "No picture: \(sample) • http://192.0.2.4/foo • Studio%20Test%
 let diagnostics = ["~/Downloads/hidden personal file", "/Volumes/Private Disk/Movie Name", "/tmp/unquoted file",
                    "./relative folder/episode", "%2FVolumes%2FEncoded%20Disk",
                    "file:///private/tmp/unquoted Private URL", "subdirectory/bare-relative"]
+let volumeChange = "12:34:56 audio: output #11: external change: mute=none volume=[1:0.0,2:0.0] → mute=none volume=[1:0.8,2:0.0]"
 let report = IssueReport(
     time: timestamp, build: .init(version: "2.0", commit: "012fade"), issue: "Нет картинки", comment: comment,
     state: .init(status: diagnostics[0], preset: "kino", mode: "extend", tvModel: "UE43M5550",
                  latencySeconds: .nan, fps: 59.9, bitrateKbps: 7400, muteMacDuringStreaming: true, errors: diagnostics),
     actions: (0..<45).map { .init(time: timestamp, action: "Кино \($0)", result: diagnostics[1]) },
-    logTail: (0..<310).map { "12:34:56 row \($0)" } + ["12:34:56 \(diagnostics[2])", "12:34:56 \(sample)"],
+    logTail: (0..<309).map { "12:34:56 row \($0)" } + [volumeChange, "12:34:56 \(diagnostics[2])", "12:34:56 \(sample)"],
     identifiers: ["Studio Test TV", "Q!"])
 let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tvmirror-report-test-\(UUID())")
 defer { try? FileManager.default.removeItem(at: folder) }
@@ -29,6 +30,7 @@ for output in [String(decoding: json, as: UTF8.self), text] {
         precondition(!output.contains(label), "diagnostic path leaked: \(label)")
     }
     precondition(output.contains("UE43M5550") && output.contains("012fade") && output.contains("12:34:56"))
+    precondition(output.contains(volumeChange), "volume-only output diagnostic was redacted")
 }
 let decoded = try JSONSerialization.jsonObject(with: json) as! [String: Any]
 let state = decoded["state"] as! [String: Any]

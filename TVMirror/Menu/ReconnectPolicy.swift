@@ -16,7 +16,11 @@ struct ReconnectPolicy {
         }
     }
     enum Effect: Equatable { case playCurrentURI, wait, offerManual }
-    enum Reason: Equatable { case otherSource, noClient, noConfirmation, attemptsExhausted }
+    enum Reason: Equatable {
+        case otherSource, noClient, noConfirmation, attemptsExhausted
+
+        var allowsPassiveRecovery: Bool { self == .noConfirmation || self == .noClient }
+    }
     enum State: Equatable {
         case stopped, connected, scheduled(Double), checking, awaitingManualConfirmation(until: Double), manual(Reason)
     }
@@ -31,6 +35,7 @@ struct ReconnectPolicy {
     private static let window = 300.0
     private static let maxInWindow = 5
     private static let transportTimeout = 8.0
+    private static let confirmationWindow = 20.0
     private(set) var state: State = .stopped
     private(set) var attempts = 0
     private var generation = 0
@@ -38,6 +43,7 @@ struct ReconnectPolicy {
     private var recentAttempts: [Double] = []
     private var graceUntil = 0.0
     private var transportDeadline = 0.0
+    private var confirmationLimit = 0.0
     private var otherSince: Double?
     private var playbackConfirmed = false
     private var progress: (firstTime: Double, first: Double, lastTime: Double, last: Double, advancedAt: Double)?
@@ -53,15 +59,16 @@ struct ReconnectPolicy {
         state = hasClient ? .connected : .scheduled(now + Self.grace)
     }
 
-    mutating func clientChanged(now: Double, hasClient: Bool) {
+    mutating func clientChanged(now: Double, hasClient: Bool, opened: Bool = false) {
         if state == .stopped || explicit { return }
+        expireConfirmation(now: now)
         if case .manual = state { return }
         if case .awaitingManualConfirmation = state { return } // A GET alone cannot confirm Play.
-        if hasClient, state != .connected {
+        if hasClient, state != .connected || (opened && !playbackConfirmed) {
             generation += 1
-            // Only a new GET gets a fresh confirmation budget. The monitor also calls
-            // clientChanged(true) on every poll; those must not extend the deadline.
-            transportDeadline = now + Self.transportTimeout
+            // A replacement GET may overlap the old one. Neither polls nor GETs
+            // can keep stale, previously confirmed playback alive.
+            transportDeadline = min(now + Self.transportTimeout, confirmationLimit)
             state = .connected
         } else if !hasClient, state == .connected {
             generation += 1
@@ -80,10 +87,15 @@ struct ReconnectPolicy {
 
     private mutating func resetObservation(now: Double) {
         graceUntil = now + Self.grace
-        transportDeadline = now + Self.transportTimeout
+        resetDeadlines(now: now)
         otherSince = nil
         progress = nil
         playbackConfirmed = false
+    }
+
+    private mutating func resetDeadlines(now: Double) {
+        transportDeadline = now + Self.transportTimeout
+        confirmationLimit = now + Self.confirmationWindow
     }
 
     mutating func renderer(_ remote: Remote, now: Double, hasClient: Bool) {
@@ -92,19 +104,20 @@ struct ReconnectPolicy {
         if case .manual(let reason) = state {
             // A timeout can clear passively, never by issuing another Play. A remote
             // stop/source change or an exhausted retry budget stays latched.
-            guard reason == .noConfirmation else { return }
+            guard reason.allowsPassiveRecovery else { return }
             if remote == .stoppedOrOtherSource { enterManual(.otherSource); return }
             guard remote == .playingOurURI, hasClient else { return }
+            state = .connected
         }
         switch remote {
         case .playingOurURI:
             otherSince = nil
             guard hasClient else { return }
             switch state {
-            case .connected, .awaitingManualConfirmation, .manual(.noConfirmation):
+            case .connected, .awaitingManualConfirmation:
                 state = .connected
                 playbackConfirmed = true
-                transportDeadline = now + Self.transportTimeout
+                resetDeadlines(now: now)
             default: break
             }
         case .stoppedOrOtherSource:
@@ -134,7 +147,8 @@ struct ReconnectPolicy {
         explicit = false
         playbackConfirmed = false
         progress = nil
-        state = .manual(reason)
+        // A stop observed just before a timeout must not become recoverable.
+        state = .manual(reason.allowsPassiveRecovery && otherSince != nil ? .otherSource : reason)
     }
 
     mutating func stop() {
@@ -154,11 +168,13 @@ struct ReconnectPolicy {
     private mutating func expireConfirmation(now: Double) {
         switch state {
         case .connected where now >= transportDeadline: break
+        case .scheduled, .checking:
+            // Include the gaps between GETs, but never cancel a user-requested Play.
+            guard !explicit, now >= confirmationLimit else { return }
         case .awaitingManualConfirmation(let deadline) where now >= deadline: break
         default: return
         }
-        // A stop observed just before expiry must not turn into a recoverable timeout.
-        enterManual(otherSince == nil ? .noConfirmation : .otherSource)
+        enterManual(.noConfirmation)
     }
 
     mutating func next(now: Double) -> Ticket? {

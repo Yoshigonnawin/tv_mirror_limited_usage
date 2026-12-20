@@ -6,6 +6,7 @@ policy.clientChanged(now: 0.5, hasClient: false)
 precondition(policy.next(now: 1.7) == nil)
 policy.clientChanged(now: 1.8, hasClient: true)
 precondition(policy.next(now: 5) == nil)
+policy.renderer(.playingOurURI, now: 5, hasClient: true)
 print("Samsung initial open → close → reopen after 1.3 s: no retry")
 
 policy.clientChanged(now: 10, hasClient: false)
@@ -66,6 +67,34 @@ reopened.renderer(playing, now: 9.30, hasClient: true)
 precondition(reopened.shouldMuteMac && reopened.attempts == 0 && reopened.next(now: 10) == nil)
 print("GET at 7.18 s → TRANSITIONING at 8.15 s → own PLAYING at 9.30 s: no retry or premature timeout")
 
+for overlap in [false, true] {
+    var cycling = ReconnectPolicy()
+    cycling.begin(now: 100, hasClient: true)
+    for t in [106.0, 112.0, 118.0] {
+        if !overlap { cycling.clientChanged(now: t - 0.1, hasClient: false) }
+        cycling.clientChanged(now: t, hasClient: true, opened: true)
+        // Closing the previous connection still leaves a live client.
+        if overlap { cycling.clientChanged(now: t + 0.1, hasClient: true) }
+        cycling.renderer(transitioning, now: t + 1, hasClient: true)
+        precondition(cycling.state == .connected && !cycling.shouldMuteMac)
+    }
+    var gap = cycling
+    gap.clientChanged(now: 119.9, hasClient: false)
+    precondition(gap.next(now: 120) == nil && gap.state == .manual(.noConfirmation))
+    gap.requestManual(now: 121)
+    precondition(gap.next(now: 121)?.explicitlyRequested == true, "expired window must not block a user Play")
+    cycling.clientChanged(now: 119.9, hasClient: true, opened: true)
+    precondition(cycling.state == .connected && cycling.next(now: 120) == nil)
+    cycling.clientChanged(now: 121, hasClient: true, opened: true)
+    precondition(cycling.state == .manual(.noConfirmation) && cycling.attempts == 0)
+    cycling.renderer(playing, now: 122, hasClient: true)
+    precondition(cycling.shouldMuteMac)
+    cycling.clientChanged(now: 129, hasClient: true, opened: true)
+    precondition(cycling.next(now: 130) == nil && cycling.state == .manual(.noConfirmation),
+                 "an overlapping GET must not prolong stale playback")
+}
+print("Six-second GET cycles with and without overlap share a 20 s limit, including gaps")
+
 for t in [10.0, 12.0, 15.17] {
     stalled.clientChanged(now: t, hasClient: true)
     stalled.renderer(transitioning, now: t, hasClient: true)
@@ -83,12 +112,37 @@ late.renderer(.unavailable, now: 26, hasClient: true)
 precondition(late.state == .manual(.noConfirmation) && !late.shouldMuteMac)
 print("Polls do not renew the GET deadline; late own PLAYING + client restores playback without Play")
 
+var noClient = ReconnectPolicy()
+noClient.begin(now: 0, hasClient: false)
+for time in [4.0, 6.0, 10.0] {
+    let ticket = noClient.next(now: time)!
+    precondition(noClient.observed(playing, ticket: ticket, now: time) == .playCurrentURI)
+    if time == 10 {
+        var stopped = noClient
+        stopped.renderer(.stoppedOrOtherSource, now: 10.1, hasClient: false)
+        stopped.finish(ticket, now: 10.2, accepted: true)
+        stopped.renderer(playing, now: 11, hasClient: true)
+        precondition(stopped.state == .manual(.otherSource) && !stopped.shouldMuteMac)
+    }
+    noClient.finish(ticket, now: time, accepted: true)
+}
+precondition(noClient.state == .manual(.noClient) && noClient.attempts == 3)
+noClient.renderer(playing, now: 11, hasClient: false)
+noClient.clientChanged(now: 12, hasClient: true, opened: true)
+noClient.renderer(transitioning, now: 13, hasClient: true)
+precondition(noClient.state == .manual(.noClient) && !noClient.shouldMuteMac)
+var lateClient = noClient
+lateClient.renderer(playing, now: 14, hasClient: true)
+precondition(lateClient.shouldMuteMac && lateClient.next(now: 15) == nil && lateClient.attempts == 3)
+print("After three accepted Plays, a late client needs own PLAYING and consumes no extra attempt")
+
 for (state, uri) in [("STOPPED", own), ("PAUSED_PLAYBACK", own), ("PLAYING", foreign), ("TRANSITIONING", foreign)] {
     let remote = ReconnectPolicy.Remote(state: state, currentURI: uri, ourURI: own)
-    var changed = stalled
-    changed.renderer(remote, now: 18, hasClient: true)
-    changed.renderer(playing, now: 19, hasClient: true)
-    precondition(changed.state == .manual(.otherSource) && !changed.shouldMuteMac && changed.next(now: 20) == nil)
+    for var changed in [stalled, noClient] {
+        changed.renderer(remote, now: 18, hasClient: true)
+        changed.renderer(playing, now: 19, hasClient: true)
+        precondition(changed.state == .manual(.otherSource) && !changed.shouldMuteMac && changed.next(now: 20) == nil)
+    }
 
     var playback = ReconnectPolicy()
     playback.begin(now: 0, hasClient: true)
@@ -125,7 +179,7 @@ func awaitingManualPlay() -> ReconnectPolicy {
     let ticket = playback.next(now: 10)!
     precondition(ticket.explicitlyRequested)
     precondition(playback.finish(ticket, now: 11, accepted: true) == .wait)
-    playback.clientChanged(now: 11.1, hasClient: true) // Immediate GET
+    playback.clientChanged(now: 11.1, hasClient: true, opened: true) // Immediate GET
     return playback
 }
 
@@ -141,6 +195,7 @@ for delay in [4.0, 6.0] {
     precondition(playback.next(now: 18) == nil)
 }
 var expired = awaitingManualPlay()
+expired.clientChanged(now: 19, hasClient: true, opened: true)
 expired.renderer(.playingOurURI, now: 20, hasClient: false)
 precondition(expired.next(now: 21) == nil && expired.state == .manual(.noConfirmation))
 expired.clientChanged(now: 21.5, hasClient: true)

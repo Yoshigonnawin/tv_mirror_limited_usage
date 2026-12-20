@@ -27,7 +27,7 @@ private extension OutputMuteDevice {
     func noteExternalChange(from before: OutputMutePolicy.Snapshot, to after: OutputMutePolicy.Snapshot) {
         func state(_ snapshot: OutputMutePolicy.Snapshot) -> String {
             let levels = snapshot.volumes.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }
-            return "mute=\(snapshot.muted.map(String.init) ?? "n/a") volume=[\(levels.joined(separator: ","))]"
+            return "mute=\(snapshot.muted.map(String.init) ?? "none") volume=[\(levels.joined(separator: ","))]"
         }
         note("external change: \(state(before)) → \(state(after))")
     }
@@ -52,6 +52,7 @@ final class OutputMute {
     private var appliedUID: String?
     private var acquiringUID: String?
     private var remuteUID: String?
+    private var pendingRemuteUID: String?
     private var unownedSample: (uid: String, snapshot: Policy.Snapshot)?
     private var missingDefaultPolls = 0
     private var outputMismatch: (output: AudioObjectID, system: AudioObjectID)?
@@ -105,6 +106,7 @@ final class OutputMute {
     }
     var cleanupComplete: Bool { !hasJournal && status != .needsAttention }
     var isAutoMuted: Bool { status == .muted && appliedUID != nil }
+    var canRemute: Bool { remuteUID != nil }
 
     func beginSession() {
         sessionActive = true
@@ -143,8 +145,9 @@ final class OutputMute {
     }
 
     func remute() {
-        guard status == .muteLost, let remuteUID else { return }
-        refresh(retryUID: remuteUID)
+        guard let remuteUID else { return }
+        pendingRemuteUID = remuteUID
+        refresh()
     }
 
     func settleForExit() async {
@@ -156,7 +159,7 @@ final class OutputMute {
 
     func poll() { refresh() }
 
-    private func refresh(review: Bool = false, retryUID: String? = nil) {
+    private func refresh(review: Bool = false) {
         let wanted = enabled && streaming && !restoreRequested
         let output = wanted ? hal.defaultOutput() : nil
         // HAL may briefly publish no default. Keep the current transaction intact
@@ -167,6 +170,15 @@ final class OutputMute {
             return
         }
         missingDefaultPolls = 0
+        // Keep the click through debounce only. A switch, Stop or sustained loss
+        // consumes it without granting permission to mute a different output.
+        let retryUID = pendingRemuteUID
+        pendingRemuteUID = nil
+        let previousStatus = status
+        let couldRemute = canRemute
+        defer {
+            if status != previousStatus || canRemute != couldRemute { onChange?() }
+        }
         checkSystemOutput(output)
         let hadJournal = hasJournal
         waitingForDevice = false
@@ -174,16 +186,16 @@ final class OutputMute {
         recoveryFailure = false
         manualUnmute = false
         remuteUID = nil
-        guard openJournal() else { setStatus(.needsAttention); return }
+        guard openJournal() else { status = .needsAttention; return }
         reconcile(output: output, wanted: wanted, review: review, retryUID: retryUID)
-        if manualUnmute { setStatus(.manualUnmute) }
-        else if recoveryFailure { setStatus(.needsAttention) }
-        else if checkingWrite { setStatus(.settling) }
-        else if remuteUID != nil { setStatus(.muteLost) }
-        else if waitingForDevice { setStatus(.waitingForDevice) }
-        else if appliedUID != nil { setStatus(.muted) }
-        else if hadJournal && !hasJournal { setStatus(.restored) }
-        else if status != .restored { setStatus(.idle) }
+        if manualUnmute { status = .manualUnmute }
+        else if recoveryFailure { status = .needsAttention }
+        else if checkingWrite { status = .settling }
+        else if canRemute { status = .muteLost }
+        else if waitingForDevice { status = .waitingForDevice }
+        else if appliedUID != nil { status = .muted }
+        else if hadJournal && !hasJournal { status = .restored }
+        else if status != .restored { status = .idle }
         if journal.devices.isEmpty && !dirty, let ticket {
             // Ownership of an idle Menu is a separate lock; there is no audio work to protect here.
             close(ticket)
@@ -239,13 +251,6 @@ final class OutputMute {
         } catch {
             warn("Автоглушение недоступно: \(error.localizedDescription)")
             return false
-        }
-    }
-
-    private func setStatus(_ value: Status) {
-        if status != value {
-            status = value
-            onChange?()
         }
     }
 
@@ -396,13 +401,11 @@ final class OutputMute {
             if let previous, previous.uid == output.uid, previous.snapshot != original {
                 output.noteExternalChange(from: previous.snapshot, to: original)
             }
+            if original.isAudible { remuteUID = output.uid }
             guard original.isAudible, retryUID == output.uid else {
                 unownedSample = (output.uid, original)
-                if original.isAudible { remuteUID = output.uid }
                 return
             }
-            overrides.remove(output.uid)
-            untouched.remove(output.uid)
             output.note("explicit re-mute requested")
         }
         guard let changes = Policy.silence(original, canMute: canMute, writableVolumes: output.writableVolumes(elements)) else {
@@ -416,6 +419,9 @@ final class OutputMute {
             return
         }
         acquireMute(output.uid, device: output, changes: changes, current: original, original: original)
+        // A blocked write with no lease leaves the audible output eligible for
+        // another click. A pending or partial write must settle first.
+        if journal.devices[output.uid] != nil { remuteUID = nil }
     }
 
     private func acquireMute(_ uid: String, device: any OutputMuteDevice, changes: [Policy.Change],
@@ -425,13 +431,16 @@ final class OutputMute {
             acquiringUID = nil
         case .blocked:
             acquiringUID = nil
-            untouched.insert(uid)
+            if overrides.allowsMute(uid) { untouched.insert(uid) }
             warn("Не удалось заглушить устройство вывода.")
         case .pending:
             acquiringUID = uid
         case .confirmed:
             acquiringUID = nil
             appliedUID = uid
+            // Only a successful re-mute supersedes the user's previous override.
+            overrides.remove(uid)
+            untouched.remove(uid)
             if let lease = journal.devices[uid], Policy.ownsConfirmedHardwareMute(lease) {
                 confirmedHardwareMutes.insert(uid)
             }
@@ -472,13 +481,18 @@ final class OutputMute {
         let elements = Set(original.volumes.keys)
         var current = snapshot
         for change in changes {
+            var missingDefault = false
             let result = OutputMuteWrite.issue(change, direction: direction, from: current, original: original,
                 previous: journal.devices[device.uid], save: { lease in
                     journal.devices[device.uid] = lease
                     dirty = true
                     return persist()
-                }, allowed: { direction == .restore || hal.defaultOutput()?.uid == device.uid },
-                read: { device.snapshot(elements: elements) }, write: device.write)
+                }, allowed: {
+                    if direction == .restore { return true }
+                    let output = hal.defaultOutput()
+                    missingDefault = output == nil
+                    return output?.uid == device.uid
+                }, read: { device.snapshot(elements: elements) }, write: device.write)
             switch result {
             case .blocked, .routeChanged:
                 device.note("\(direction.rawValue) write blocked (journal, output or snapshot changed)")
@@ -487,7 +501,14 @@ final class OutputMute {
                     device.noteExternalChange(from: current, to: observed)
                     if sessionActive { overrides.record(device.uid) }
                 }
-                if case .routeChanged = result { return .routeChanged }
+                if case .routeChanged = result {
+                    // The default can also disappear between sampling and the
+                    // write guard. Only retry after a clean rollback, for this UID.
+                    if missingDefault, remuteUID == device.uid, journal.devices[device.uid] == nil {
+                        pendingRemuteUID = device.uid
+                    }
+                    return .routeChanged
+                }
                 return .blocked
             case .pending:
                 device.note("\(direction.rawValue) write awaiting HAL confirmation")

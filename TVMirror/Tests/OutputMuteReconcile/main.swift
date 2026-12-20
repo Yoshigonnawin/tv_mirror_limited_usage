@@ -16,6 +16,8 @@ final class FakeDevice: OutputMuteDevice {
     var canMute: Bool { current.muted != nil }
     var writes: [Change] = []
     var delayNext = false
+    var readable = true
+    var readsBeforeFailure: Int?
     private var pending: Change?
 
     init(_ id: UInt32, _ snapshot: Snapshot) {
@@ -26,7 +28,11 @@ final class FakeDevice: OutputMuteDevice {
     func volumeElements(forMute: Bool) -> Set<UInt32>? { Set(current.volumes.keys) }
     func writableVolumes(_ elements: Set<UInt32>) -> Set<UInt32> { elements }
     func snapshot(elements: Set<UInt32>) -> Snapshot? {
-        elements == Set(current.volumes.keys) ? current : nil
+        if let remaining = readsBeforeFailure {
+            readsBeforeFailure = remaining > 0 ? remaining - 1 : nil
+            if remaining == 0 { return nil }
+        }
+        return readable && elements == Set(current.volumes.keys) ? current : nil
     }
 
     func write(_ change: Change) -> Bool {
@@ -193,6 +199,106 @@ MainActor.assumeIsolated {
         precondition(other.current == Snapshot(muted: false, volumes: [0: 0.7]))
     }
 
+    scenario("blocked re-mute remains available but never retries on its own") { audio, _, device in
+        audio.setStreaming(true)
+        device.current = original
+        audio.poll()
+        device.readsBeforeFailure = 1 // Initial sample succeeds, pre-write validation fails.
+        audio.remute()
+        precondition(audio.status == .needsAttention && audio.canRemute && !audio.hasJournal)
+        audio.poll()
+        audio.poll()
+        precondition(audio.canRemute && device.current.isAudible && device.writes == [.mute(true)])
+        device.delayNext = true
+        audio.remute()
+        precondition(!audio.canRemute && audio.status == .settling)
+        device.settle()
+        audio.poll()
+        precondition(audio.isAutoMuted && !audio.canRemute && device.writes == [.mute(true), .mute(true)])
+        audio.setStreaming(false)
+        audio.setStreaming(true)
+        precondition(audio.isAutoMuted, "confirmation releases the old override")
+    }
+
+    scenario("old output recovery failure does not hide re-mute or its UI updates") { audio, hal, device in
+        audio.setStreaming(true)
+        device.readable = false
+        let other = hal.devices[1]
+        hal.output = other
+        audio.poll()
+        precondition(audio.status == .needsAttention && !audio.canRemute && other.current.muted == true)
+        var updates = 0
+        audio.onChange = { updates += 1 }
+        other.current = original
+        audio.poll()
+        precondition(audio.status == .needsAttention && audio.canRemute && updates == 1)
+        audio.remute()
+        precondition(audio.status == .needsAttention && !audio.canRemute && updates == 2)
+        precondition(other.writes == [.mute(true), .mute(true)] && device.writes == [.mute(true)])
+        device.readable = true
+        audio.poll()
+        precondition(device.current == original && audio.isAutoMuted)
+    }
+
+    scenario("re-mute survives two missing defaults and uses the latest levels") { audio, hal, device in
+        audio.setStreaming(true)
+        device.current = original
+        audio.poll()
+        hal.output = nil
+        audio.remute()
+        audio.poll()
+        precondition(audio.canRemute && device.writes == [.mute(true)])
+        device.current.volumes[0] = 0.7
+        hal.output = device
+        audio.poll()
+        precondition(audio.isAutoMuted && !audio.canRemute && device.writes == [.mute(true), .mute(true)])
+        audio.setStreaming(false)
+        precondition(device.current == Snapshot(muted: false, volumes: [0: 0.7]))
+    }
+
+    scenario("default disappears at the re-mute write guard") { audio, hal, device in
+        audio.setStreaming(true)
+        device.current = original
+        audio.poll()
+        hal.loseAfterRead = true
+        audio.remute()
+        precondition(device.writes == [.mute(true)] && !audio.hasJournal)
+        audio.poll()
+        hal.output = device
+        audio.poll()
+        precondition(audio.isAutoMuted && device.writes == [.mute(true), .mute(true)])
+    }
+
+    scenario("debounced click expires on switch, sustained loss or playback stop") { audio, hal, device in
+        audio.setStreaming(true)
+        device.current = original
+        audio.poll()
+        let other = hal.devices[1]
+        hal.output = other
+        audio.poll()
+        other.current = original
+        audio.poll()
+        enum Interruption: CaseIterable { case switchOutput, loss, stop }
+        for interruption in Interruption.allCases {
+            hal.output = nil
+            audio.remute()
+            switch interruption {
+            case .switchOutput:
+                hal.output = device
+                audio.poll()
+            case .loss:
+                audio.poll()
+                audio.poll()
+            case .stop:
+                audio.setStreaming(false)
+            }
+            hal.output = other
+            audio.setStreaming(true)
+            audio.poll()
+            precondition(audio.canRemute && other.writes == [.mute(true)] && device.writes == [.mute(true)])
+        }
+    }
+
     scenario("manual volume edit survives our delayed restore") { audio, _, device in
         audio.setStreaming(true)
         device.current.volumes[0] = 0.65
@@ -223,6 +329,7 @@ MainActor.assumeIsolated {
         device.current.volumes[1] = 0.8
         audio.poll()
         precondition(audio.status == .muteLost && !audio.hasJournal)
+        precondition(messages.contains { $0.contains("external change: mute=none volume=[1:0.0,2:0.0] → mute=none volume=[1:0.8,2:0.0]") })
         audio.remute()
         audio.restoreNow()
         audio.poll()

@@ -90,7 +90,7 @@ final class VideoEncoder {
         _ = set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
         // In low-latency mode VideoToolbox uses long-term reference frames (LTR, MMCO) by default.
         // The hardware decoder of a 2017 Samsung fails on such a stream with MEDIA_ERR_DECODE — turn them off.
-        if lowLatency { _ = set(kVTCompressionPropertyKey_EnableLTR, ltr ? kCFBooleanTrue : kCFBooleanFalse) }
+        let ltrStatus = lowLatency ? set(kVTCompressionPropertyKey_EnableLTR, ltr ? kCFBooleanTrue : kCFBooleanFalse) : nil
         _ = set(kVTCompressionPropertyKey_MaxKeyFrameInterval, (fps * 2) as CFNumber)
         _ = set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 2.0 as CFNumber)
         _ = set(kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber)
@@ -100,8 +100,28 @@ final class VideoEncoder {
         _ = set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
         _ = set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
         _ = set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
-        VTCompressionSessionPrepareToEncodeFrames(session)
-        log("H.264 encoder: \(width)×\(height) @\(fps), \(bitrate / 1000) kbit/s, low-latency: \(lowLatency ? "yes" : "no"), LTR: \(lowLatency && ltr ? "yes" : "no"), profile: \(profile)\(plainSPS ? ", plain SPS" : "")")
+        let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
+        var value: Unmanaged<CFBoolean>?
+        let readStatus = VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_EnableLTR,
+                                               allocator: nil, valueOut: &value)
+        let actualLTR = readStatus == noErr ? value.map { CFBooleanGetValue($0.takeRetainedValue()) } : nil
+        let summary = "\(width)×\(height) @\(fps), \(bitrate / 1000) kbit/s, low-latency: \(lowLatency ? "yes" : "no"), profile: \(profile)\(plainSPS ? ", plain SPS" : "")"
+        Self.logStartup(summary, requestedLTR: ltr, ltrStatus: ltrStatus, actualLTR: actualLTR, prepareStatus: prepareStatus)
+    }
+
+    static func logStartup(_ summary: String, requestedLTR: Bool, ltrStatus: OSStatus?, actualLTR: Bool?, prepareStatus: OSStatus) {
+        if let ltrStatus, ltrStatus != noErr {
+            log("H.264: EnableLTR=\(requestedLTR) failed: status=\(ltrStatus)")
+        }
+        if prepareStatus != noErr {
+            log("H.264: VTCompressionSessionPrepareToEncodeFrames failed: status=\(prepareStatus)")
+        }
+        // A rejected request to disable LTR may leave the hardware default enabled.
+        let ltr: String
+        if let actualLTR { ltr = actualLTR ? "yes" : "no" }
+        else if ltrStatus == noErr { ltr = requestedLTR ? "yes (accepted)" : "no (accepted)" }
+        else { ltr = "unknown" }
+        log("H.264 encoder: \(summary), LTR: \(ltr)")
     }
 
     // Submission and callbacks can run on different threads. A run of dropped

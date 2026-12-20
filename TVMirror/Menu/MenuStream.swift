@@ -106,10 +106,10 @@ final class MenuStream {
             guard let self, let s, self.session === s else { return }
             s.afterDisplayRemoval = self.prepareDisplayRemoval?(id, s.repairDock)
         }
-        s.server.onEvent = { [weak self, weak s] _, host in
+        s.server.onEvent = { [weak self, weak s] event, host in
             MainActor.assumeIsolated {
                 guard let self, let s, self.session === s, host == s.ip else { return }
-                self.clientChanged(s)
+                self.clientChanged(s, opened: event == "ts-open")
             }
         }
         s.startup = Task { [self, s] in
@@ -174,10 +174,10 @@ final class MenuStream {
         }
     }
 
-    private func clientChanged(_ s: Session) {
+    private func clientChanged(_ s: Session, opened: Bool = false) {
         guard s.monitor != nil, phase != .stopping else { return }
         let hasClient = s.server.tsCount(from: s.ip) > 0
-        s.reconnect.clientChanged(now: now(), hasClient: hasClient)
+        s.reconnect.clientChanged(now: now(), hasClient: hasClient, opened: opened)
         updatePlayback(s)
     }
 
