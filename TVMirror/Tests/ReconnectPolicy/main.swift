@@ -169,7 +169,8 @@ for (state, uri) in [("STOPPED", own), ("PAUSED_PLAYBACK", own), ("PLAYING", for
     print("\(state) (\(uri)) with HTTP still open: release mute, latch manual until user Play")
 }
 precondition(ReconnectPolicy.Remote(state: "PLAYING", currentURI: "", ourURI: own) == .unavailable)
-precondition(ReconnectPolicy.Remote(state: "LG_TRANSITIONING", currentURI: own, ourURI: own) == .unavailable)
+precondition(ReconnectPolicy.Remote(state: "LG_TRANSITIONING", currentURI: own, ourURI: own) == .playingOurURI)
+precondition(ReconnectPolicy.Remote(state: "LG_TRANSITIONING", currentURI: "", ourURI: own) == .unavailable)
 
 func awaitingManualPlay() -> ReconnectPolicy {
     var playback = ReconnectPolicy()

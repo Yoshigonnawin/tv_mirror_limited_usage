@@ -21,7 +21,7 @@ struct TV: Identifiable, Hashable, Codable {
 enum DLNA {
     static let avt = "urn:schemas-upnp-org:service:AVTransport:1"
     private static let stopTimeout = 3.0
-    private static let playTimeout = 12.0
+    private static let playTimeout = 6.0
     private static let stopSession = directSession(timeout: stopTimeout, resourceTimeout: stopTimeout, delegate: NoRedirects())
     private static let playSession = directSession(timeout: playTimeout, resourceTimeout: playTimeout, delegate: NoRedirects())
     private static let telemetrySession = directSession(timeout: 1, resourceTimeout: 1, delegate: NoRedirects())

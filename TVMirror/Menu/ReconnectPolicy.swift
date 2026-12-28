@@ -8,7 +8,7 @@ struct ReconnectPolicy {
                 self = .stoppedOrOtherSource
             } else if let currentURI, !currentURI.isEmpty, currentURI != ourURI {
                 self = .stoppedOrOtherSource
-            } else if state == "PLAYING", currentURI == ourURI {
+            } else if (state == "PLAYING" || state == "LG_TRANSITIONING"), currentURI == ourURI {
                 self = .playingOurURI
             } else {
                 self = .unavailable
