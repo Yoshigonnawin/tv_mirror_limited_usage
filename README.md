@@ -1,129 +1,104 @@
-# mac-dlna-mirror
+# TVMirror
 
-**TVMirror** is a small native macOS app that sends your Mac's screen and system audio to a smart TV over plain DLNA, with about **1 second of latency**. You don't need a cable, AirPlay, a dongle or an app on the TV.
+Личный форк [sdhrny13/mac-dlna-mirror](https://github.com/sdhrny13/mac-dlna-mirror) под лицензией [MIT](LICENSE). TVMirror передаёт экран и системный звук Mac на телевизор по Wi‑Fi через DLNA. Основной сценарий — смотреть онлайн-видео, например аниме в браузере, на телевизоре без AirPlay. На телевизор ничего устанавливать не нужно: Mac захватывает экран через ScreenCaptureKit и отдаёт поток H.264/AAC в MPEG-TS встроенному DLNA-плееру.
 
-It was built for TVs that don't have AirPlay, such as Samsung models from before 2018 on Tizen 2.x/3.x. macOS can't use their Miracast, so the only built-in way in is the TV's DLNA media player. That player normally buffers 5–8 seconds of video. TVMirror works around this buffering; the details are under [How it works](#how-it-works).
+## Пользоваться без терминала
 
-## Features
-
-- **Mirror** the Mac screen, or use the TV as a **second display** (a virtual monitor that you can drag windows onto).
-- **System audio** comes along, captured with ScreenCaptureKit. BlackHole and other virtual audio drivers aren't needed.
-- **About 1 s latency**, held steady. A plain DLNA stream from other tools usually runs 5–8 s behind.
-- **720p/1080p at 30 or 60 fps.**
-- **English and Russian interface.** It follows the macOS language, and you can switch it at the top of the window.
-- **One self-contained binary** that uses only Apple system frameworks. No ffmpeg and no Xcode project are needed.
-- The TV is found automatically with SSDP, and you can also enter its IP address by hand.
-
-## Status
-
-This is a personal project that has been tested on one setup:
-
-| TV | Mac | Result |
-|---|---|---|
-| Samsung UE43MU6100 (2017, Tizen 3.0) | MacBook Air (Apple Silicon), macOS 26 | Mirror and second display work. Latency is ~1.0 s, 1080p60 is smooth, audio is in sync, and a 16-minute session ran with no rebuffering. |
-
-Other TVs with a DLNA/UPnP MediaRenderer should work at least as a plain stream, but nobody has tested them yet. The latency tricks depend on how the TV's player behaves. **If you try it on another TV, please open an issue** with the model and what happened, and include `~/Library/Logs/TVMirror.log`. TV and computer names, your home folder and IP addresses are masked in it, so it is safe to share.
-
-Things to know:
-
-- The app isn't notarized by Apple (that needs a paid developer account), so macOS asks you to confirm the first launch. The steps are below.
-- Second-display mode uses Apple's private `CGVirtualDisplay` API, which tools like DeskPad and BetterDisplay also use. A future macOS update could break it.
-- The download is a universal app for Apple Silicon and Intel. It has been tested on Apple Silicon; the Intel version has only been run under Rosetta, not on a real Intel Mac.
-
-## Requirements
-
-- macOS 14 Sonoma or later
-- A TV with DLNA/UPnP on the same local network as the Mac
-
-## Install
-
-### Download
-
-1. Download **TVMirror-2.0.dmg** from [Releases](https://github.com/sdhrny13/mac-dlna-mirror/releases/latest).
-2. Open it and drag **TVMirror** into **Applications**.
-3. Open TVMirror from Applications. The first time, macOS says it can't verify the app. Click **Done**, then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to TVMirror. This is needed only once.
-
-If you prefer Terminal, this one command does the same as step 3:
+Один раз соберите **TVMirror Menu** из корня клона. Нужны Apple Silicon, macOS 14+ и Command Line Tools (`xcode-select --install`); полный Xcode не нужен:
 
 ```bash
-xattr -dr com.apple.quarantine /Applications/TVMirror.app
+./build-headless.sh --menubar TVMirror/build/next/TVMirrorMenu.app
 ```
 
-To check the download, put the `.sha256` file from the release next to the image and run `shasum -a 256 -c TVMirror-2.0.dmg.sha256`.
+Дальше терминал не нужен:
 
-### Build from source
+1. В Finder откройте `TVMirror/build/next` и запустите `TVMirrorMenu.app` оттуда либо **сначала** перенесите его в «Программы» (`/Applications`). Выберите один постоянный путь. Не запускайте Menu во время просмотра из старой headless-копии.
+2. При открытии TVMirror появится **окно управления**. Если значок в строке меню не виден из-за выреза, откройте TVMirror Menu снова из «Программ» — окно появится даже у уже работающей копии. В окне или в меню **Телевизор** нажмите **Обновить список** и выберите свой ТВ либо используйте **Ввести IP…**. Если найден один ТВ и ничего не выбрано, Menu выберет его автоматически. Если macOS спросит, разрешите **Локальную сеть**. Подключите Mac и ТВ к одной локальной сети; если VPN блокирует локальный трафик, разрешите доступ к LAN в настройках VPN.
+3. Выберите **Режим → Расширить** (перетащите браузер на второй экран) или **Дублировать**. Первый и рекомендуемый пункт — **▶ Интерактив**, с целью 1,0 с. При догоне звук может временно пропадать. **▶ Кино** — для фильмов: около 4 с задержки на проверенном ТВ, зато без провалов звука из-за догона.
+4. Когда macOS попросит, разрешите **TVMirror Menu** запись экрана и системного аудио в «Системные настройки → Конфиденциальность и безопасность». Затем завершите Menu через **Выйти** и откройте ту же копию снова. Разрешения headless-копии не переносятся на Menu, а после пересборки их может понадобиться выдать снова.
+5. Для завершения показа нажмите **■ Стоп**, для закрытия приложения — **Выйти**. Закрытие окна крестиком убирает его и иконку из Dock, но оставляет приложение в строке меню. **Запускать при входе** регистрирует приложение через `SMAppService`; если macOS просит подтверждение, проверьте «Системные настройки → Основные → Объекты входа». При входе окно не открывается, если нет предупреждений о звуке или прошлой очистке; трансляция не включается автоматически.
 
-You need the Command Line Tools (`xcode-select --install`); the full Xcode isn't needed. The build takes about a minute.
+Menu — отдельный AppKit-бандл. Когда открыто окно управления, в Dock появляется иконка. Окно и меню управляют одним сеансом: Menu использует тот же `Engine` и общую блокировку, которую не держит вне активного сеанса. При обрыве Menu выжидает и перед автоматическим `Play` проверяет состояние ТВ и URI своего потока. После подтверждённой паузы, остановки или смены источника Menu возвращает звук Mac и ждёт нажатия **Переподключить**, даже если HTTP-соединение осталось открытым. Проверка и команда — отдельные запросы: действие с пульта может прийти между ними.
+
+**Глушить звук Mac во время трансляции** включено по умолчанию в Menu. После подтверждения воспроизведения Menu включает mute на текущем устройстве вывода либо ставит уровень в 0, если mute недоступен. При Stop, выходе или переходе к ручному переподключению Menu возвращает прежнее состояние, только если настройки устройства всё ещё совпадают с выставленными им значениями. При смене вывода Menu глушит новое устройство; восстановление отключённого устройства откладывается до его появления. Если драйвер не подтвердил изменение, Menu сохраняет запись и просит проверить звук, а не перезаписывает неизвестное состояние. Состояние галочки включается в локальный отчёт.
+
+**Если звук не вернулся:** откройте ту же копию Menu снова, подключите прежнее устройство (например AirPods) и выберите **Вернуть звук Mac**, если кнопка доступна. Если Menu показывает **Снимите mute: Настройки → Звук**, оно не может безопасно подтвердить, что mute выставило именно оно. Нажмите **Открыть настройки звука**, выберите нужное устройство вывода и снимите mute вручную. После принудительного завершения Menu не может восстановить звук, пока его не запустят снова.
+
+Если Menu замечает, что вы сами сняли mute или изменили громкость Mac, оно больше не глушит это устройство в текущем сеансе, даже после переподключения. Решения о глушении и восстановлении отмечены в логе как `audio:`.
+
+Во время показа **Громкость ТВ** в окне и в меню читает и меняет уровень через DLNA RenderingControl. Menu использует диапазон и шаг, объявленные ТВ, или шкалу 0–100 по умолчанию. Если ТВ не отвечает на чтение `InstanceID=0` / `Master`, управление недоступно — используйте пульт. Чтобы управлять ТВ клавишами громкости Mac, включите одноимённую галочку и разрешите **Универсальный доступ** для TVMirror Menu в настройках macOS. Клавиши перенаправляются только пока Menu глушит Mac и ТВ отвечает; без разрешения или перехвата используйте слайдер. Если ТВ не отвечает на чтение mute, Menu показывает **Mute ТВ недоступен** и не передаёт перехваченную клавишу Mac, чтобы не включить двойной звук.
+
+**Выйти** и системные сигналы дают очистке до 8 секунд. Если этого не хватило, процесс выходит, освобождает блокировку трансляции и оставляет журнал звука для следующего запуска. При повторном открытии Menu покажет предупреждение о незавершённой очистке.
+
+Аудио для ТВ берётся из [потока аудио приложений ScreenCaptureKit](https://developer.apple.com/videos/play/wwdc2022/10155/), а не с микрофона или физического выхода. [В захвате на ScreenCaptureKit](https://screentailor.com/en/guides/record-internal-system-audio-on-mac) mute динамиков не выключает захват. Если конкретное устройство вывода ведёт себя иначе, снимите галочку в Menu.
+
+### Сообщить о сбое
+
+Выберите **Что-то не работает…**, укажите действие или симптом и, если нужно, допишите короткий комментарий. **Сохранить** создаёт JSON и текст локально, ничего не отправляя. В отчёте — версия сборки, состояние потока, последние действия и хвост лога. Из этих полей убираются распознанные сетевые адреса, URL и известные имена устройств; диагностические строки с распознанными путями скрываются целиком. Свободный комментарий проверяйте перед передачей: фильтр не знает всех имён и путей, которые вы можете упомянуть.
+
+**Показать отчёты в Finder** открывает `~/Library/Application Support/TVMirror/reports`. Агенту можно сказать: «прочитай `~/Library/Application Support/TVMirror/reports` и разбери последний отчёт». **Открыть лог** открывает отдельный `~/Library/Logs/TVMirrorMenu.log`.
+
+## Сборка для терминала
+
+Нужны Mac на Apple Silicon, macOS 14 или новее и телевизор с DLNA/UPnP MediaRenderer в той же локальной сети. Для сборки без окна достаточно Command Line Tools; полный Xcode не нужен.
 
 ```bash
-git clone https://github.com/sdhrny13/mac-dlna-mirror.git
-cd mac-dlna-mirror
-TVMirror/build.sh
-open TVMirror/build/TVMirror.app
+xcode-select --install  # один раз, если инструменты ещё не установлены
+git clone https://github.com/Yoshigonnawin/tv_mirror_limited_usage.git
+cd tv_mirror_limited_usage
+./build-headless.sh
 ```
 
-`TVMirror/release.sh` builds the universal app and the downloadable `TVMirror-<version>.dmg` into `TVMirror/build/release/`.
+Сборка появится в `TVMirror/build/TVMirrorHeadless.app`. Чтобы не менять рабочее приложение, укажите другой путь: `./build-headless.sh TVMirror/build/next/TVMirrorHeadless.app`. Для запуска и остановки этой копии задавайте `TVMIRROR_APP=TVMirror/build/next/TVMirrorHeadless.app` перед соответствующей командой. Относительный `TVMIRROR_APP` считается от каталога скриптов. Скрипт не заменяет GUI и отказывается при обнаружении запущенной копии; не запускайте её одновременно с установкой. При замене headless-сборки прежний бандл сохраняется как `.app.prev`; предыдущие резервные копии не удаляются.
 
-## First launch
+## Настройка и запуск
 
-macOS asks for two permissions:
+1. Узнайте локальный IPv4-адрес телевизора в его настройках сети или найдите его через SSDP:
 
-1. **Local Network**, so the app can find the TV. If you miss the prompt, go to System Settings → Privacy & Security → Local Network → TVMirror.
-2. **Screen & System Audio Recording**, under System Settings → Privacy & Security. Restart the app after you grant it.
+   ```bash
+   TVMIRROR_LOG="$HOME/Library/Logs/TVMirror-discovery.log" \
+     TVMirror/build/TVMirrorHeadless.app/Contents/MacOS/TVMirror --discover
+   ```
 
-Then pick your TV, choose **Mirror** or **Second display**, and press **Start streaming**. The TV switches to its media player on its own.
+   Отдельный лог нужен, чтобы поиск не затёр лог трансляции. Успешный `--discover` из Terminal не подтверждает разрешение «Локальная сеть» у `.app`, запущенного через `open`.
 
-## How it works
-
-The Mac does the capturing, encoding and serving:
-
-```
-ScreenCaptureKit ──► VideoToolbox H.264 ─┐
- (screen + audio)                        ├─► MPEG-TS muxer ─► HTTP /screen.ts ◄── TV's DLNA player
-                 └─► AudioConverter AAC ─┘                         ▲
-                                                SOAP SetAVTransportURI + Play
-```
-
-1. The app finds the TV with SSDP and calls `SetAVTransportURI` and `Play` on the TV's AVTransport service. The TV then pulls an endless MPEG-TS stream over HTTP from the Mac, at a per-session random path that only the TV's address can open. The project has its own TS muxer for PAT/PMT, PES, PCR and ADTS.
-2. **Latency catch-up.** At startup the TV's player fills a buffer of about 4 s and then plays at exactly 1×, so that delay never goes away by itself. TVMirror measures the real delay by polling `GetPositionInfo` (Samsung reports `RelTime` with millisecond precision). It then briefly runs the stream clock at 0.75–0.85×: the TV receives content slightly faster than real time, plays it at 1× and drains the extra buffer until about 1 s is left. Audio is muted during the catch-up, which takes a few seconds.
-3. **Null-packet padding.** The TV decides when to rebuffer based on bytes, not seconds. A static desktop encodes to only a few dozen kbit/s, so the buffer looks empty and the TV pauses to rebuffer. TVMirror pads the stream with TS null packets up to 8 Mbit/s. Without the padding, the TV rebuffers at around 2 s of latency. With it, the latency holds at about 1 s.
-4. **60 fps fix.** VideoToolbox doesn't write `timing_info` into the H.264 SPS. Without it, the Samsung player plays at about 30 fps even when the stream carries 60. TVMirror rewrites the SPS to add VUI timing (`SPS.swift`).
-5. **Decoder-safe H.264.** The encoder uses low-latency rate control and Constrained High profile with no B-frames, and long-term reference frames are disabled. With LTR on, the TV's decoder fails.
-6. **Audio clock drift.** The audio clock and the video clock drift apart slowly. TVMirror corrects small drift by resampling by up to ±0.5%. It does a hard resync only when the drift goes above 200 ms.
-7. **Second display.** The app creates a virtual 1920×1080 monitor with `CGVirtualDisplay`. It waits until the monitor really becomes active and retries with a new vendor/product/serial if it doesn't, because some identities are accepted but never come up.
-8. **VPN-friendly discovery.** SSDP is sent separately on every LAN interface with `IP_MULTICAST_IF`, so TV discovery still works when a VPN takes over the default route.
-
-## Troubleshooting
-
-- **The TV isn't found.** Check the Local Network permission. If you rebuilt the app while it was running, quit and reopen it, because macOS revokes Local Network access from a running binary that changed on disk. You can also type the TV's IP address by hand.
-- **The screen recording permission seems ignored.** Run `tccutil reset ScreenCapture local.tvmirror.app`, start the app and grant the permission again.
-- **The latency creeps up.** If the TV rebuffers, TVMirror raises its latency target by 0.25 s and catches up again. A weak Wi-Fi link to the TV is the usual cause.
-- **The Mac runs warm.** Switch to 30 fps, which halves capture and encoding work.
-- Logs are in `~/Library/Logs/TVMirror.log`.
-
-## Security
-
-- The stream is served over HTTP on port 8090 (or the next free port), but **only the selected TV's IP address and the Mac itself can connect**. Any other device is disconnected before the server reads its request.
-- The stream address contains a random token that changes with every session (`/screen-<token>.ts`). It only works while streaming.
-- The server limits how many connections it accepts at once, drops clients that don't send a request within 5 seconds, and accepts only short `GET`/`HEAD` requests.
-- During discovery, a device description is accepted only if it comes over plain `http` from the same private IP address that answered SSDP. Its control URL must point to that same address, and redirects are refused.
-- The log masks TV and computer names, the account name, the home folder, the stream token and IP addresses (a home-network address keeps only its last number).
-- The stream itself is **not encrypted**: TV DLNA players don't support HTTPS. Someone who can capture traffic on your Wi-Fi could still record it, so don't stream sensitive content on networks you don't trust.
-
-## Command line
-
-The same binary has a headless mode for testing:
+2. Скопируйте `tv.conf.example` в `tv.conf` рядом с `tv-start.sh`. Оставьте одну строку с локальным IPv4 без кавычек: либо `TV_IP=192.168.1.50`, либо `192.168.1.50` (адрес условный). Пустые строки и комментарии `#` игнорируются. `tv.conf` не попадёт в Git. Непустая переменная `TV_IP` имеет приоритет.
+3. При первом запуске разрешите TVMirror доступ к **Локальной сети** и **Запись экрана и системного аудио** в «Системные настройки → Конфиденциальность и безопасность». Если разрешение выдали после неудачного старта, запустите приложение снова. После пересборки или перехода на другой `.app` macOS может сбросить разрешения или попросить их заново: подпись ad-hoc с явным требованием по идентификатору не гарантирует их перенос.
 
 ```bash
-APP=TVMirror/build/TVMirror.app/Contents/MacOS/TVMirror
-$APP --discover                                   # list TVs
-$APP --headless --tv 192.168.1.50 --catchup --pad-kbps 8000 --fps 60 --duration 60
-$APP --headless --test-pattern --tv 192.168.1.50 --catchup --pad-kbps 8000
-$APP --headless --test-pattern                    # no TV: prints a local URL for ffprobe or VLC
+./tv-start.sh                      # interactive extend
+./tv-start.sh kino mirror
+./tv-start.sh interactive extend
+./tv-stop.sh
 ```
 
-Other flags: `--height 720|1080`, `--no-audio`, `--extend` (second display), `--target 1.0` (latency target in seconds), `--catch-rate 0.85`, `--no-fps-sps` and `--profile main|high`.
+| Пресет | Что меняется |
+| --- | --- |
+| **`kino`** | Для фильмов: около 4 с задержки на проверенном ТВ, без провалов звука из-за догона. До 1080p, 60 кадр/с, `--pad-kbps 8000`, без `--catchup`. `--target 1.5` — диагностический ориентир; фактическую задержку определяет плеер. |
+| **`interactive`** (по умолчанию) | До 1080p, 60 кадр/с, тот же padding, `--catchup --target 1.0 --catch-rate 0.85`. Приоритет — быстрее увидеть реакцию на действия; во время догона звук временно заменяется тишиной. |
 
-## License
+- **`extend`** создаёт виртуальный второй экран 1920×1080. Перетащите на него окно браузера. Режим использует закрытый API macOS и может перестать работать после обновления системы.
+- **`mirror`** дублирует основной экран с сохранением пропорций. Попробуйте его, если виртуальный экран не появился.
 
-[MIT](LICENSE)
+Повторный `tv-start.sh` сначала проверяет настройки, затем останавливает сеанс выбранной сборки. `tv-start.sh` и `tv-stop.sh` выполняются по одной команде за раз; параллельная команда получает ошибку. Скрипты адресуют только владельца сеанса, а не поиск `--discover` из той же копии. Если PID, путь и время запуска процесса нельзя подтвердить, скрипт не посылает сигнал и не запускает новый сеанс. `tv-stop.sh` ждёт около 12 секунд после SIGINT; аварийный SIGTERM не подтверждает очистку.
+
+Обновлённые сборки делят `~/Library/Application Support/TVMirror/stream.lock`, независимо от пути `.app`. `tv-start.sh` запускает только сборки с текущим форматом блокировки. Новая копия также откажется запускаться рядом со старым активным headless-сеансом. Чтобы остановить старую копию без блокировки из скрипта, выберите её через `TVMIRROR_APP` (или оставьте путь по умолчанию), а `TVMIRROR_PID_HELPER` укажите на `Contents/MacOS/TVMirror` из новой сборки. Запущенная напрямую старая копия блокировку не соблюдает; промежуточную сборку со старым форматом блокировки останавливайте скриптом от её версии.
+
+Успех `tv-start.sh` означает, что macOS приняла запрос на запуск, а не что ТВ уже воспроизводит поток. Ошибки подключения смотрите в `~/Library/Logs/TVMirror.log` (`tail -f ~/Library/Logs/TVMirror.log`); конфликт блокировки выводится в stderr и в системный журнал (подсистема `local.tvmirror.app`, категория `startup`). Перед публикацией проверьте выдержку вручную: маскирование в логе частичное, а вывод `--discover` содержит сетевые адреса и имена устройств.
+
+## Что показали замеры и чего ожидать
+
+- На Samsung UE43M5550 (2017) профиль **`interactive`** (1080p60, padding 8000, догон) с целью 1,0 с снизил задержку примерно с 4,0 до 1,0 с за 25 с. После догона оценка держалась около 1,00–1,01 с, энкодер сообщал 0 мс вставленной тишины. Это данные `RelTime`, не замер задержки до картинки на панели и не гарантия для другой сети или модели.
+- Во время догона в логе наблюдалось около **18 с вставленной тишины**. Padding дополняет поток пустыми пакетами, а не задаёт битрейт видео.
+- Перед повтором после ошибки SOAP приложение проверяет, не воспроизводит ли ТВ уже URI этого сеанса. Если три попытки SOAP завершились ошибками и воспроизведение подтвердить не удалось, захват прекращается. Успешный ответ Play сам по себе не подтверждает устойчивое чтение потока.
+
+## Известные ограничения
+
+- На Samsung UE43M5550 `--target` ниже 1,0 с вызывал частую повторную буферизацию с возвратом задержки примерно к 4 с (при 0,8 с — каждые 10–30 с в проверенном сеансе). Для этой модели оставляйте цель 1,0 с.
+- Старый оконный GUI на SwiftUI требует полный Xcode и в форке не поддерживается; Menu на AppKit собирается без Xcode. Часть очистки энкодера пока синхронна.
+- Установка не синхронизируется с запуском legacy-копии, исполняемые файлы сверяются по пути, а `TRANSITIONING` не считается подтверждением воспроизведения при повторе Play.
+- Автоматическое переподключение есть только в Menu: до пяти попыток за пять минут. Короткое открытие потока не обнуляет счётчик; нужен устойчивый просмотр с продвижением позиции.
+- Если ТВ сообщает `PLAYING` для нашего потока, но `RelTime` замер, Menu может продолжать показывать «Идёт» и оставлять звук Mac заглушённым. Используйте «Стоп» или «Вернуть звук Mac».
+- В режиме «Расширить» Dock иногда не возвращается после удаления виртуального экрана. **Чинить Dock после остановки** (включено по умолчанию) действует только после кнопки **Стоп**: если Dock был на виртуальном экране, Menu ждёт стабилизации экранов и трёх разнесённых снимков без панели, прежде чем отправить системному Dock один `SIGTERM`. При неоднозначности вместо сигнала предлагает **Перезапустить Dock** вручную с подтверждением. Настройки Dock, основной экран и окна других приложений TVMirror не меняет. Решение отмечается как `ui: Dock → …`.
+- Для локальных отчётов пока нет ротации и лимита байтов; ошибки открытия Finder остаются в логе, без отдельного окна.
+- Поток передаётся по HTTP без шифрования. Используйте доверенную локальную сеть; защищённое DRM-видео может не попасть в захват экрана.

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds TVMirror.app. Only the Command Line Tools are needed (xcode-select --install), not Xcode.
+# Builds the SwiftUI GUI (TVMirror.app). Requires full Xcode; for CLT use ../build-headless.sh.
 # ARCHS="arm64 x86_64" ./build.sh builds a universal app (Apple Silicon + Intel), as release.sh does.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -8,6 +8,10 @@ APP="build/TVMirror.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 slices=()
+sources=()
+for file in Sources/*.swift; do
+  [[ "${file##*/}" == HeadlessStub.swift ]] || sources+=("$file")
+done
 for arch in $ARCHS; do
   obj="build/obj/$arch"
   mkdir -p "$obj"
@@ -15,7 +19,7 @@ for arch in $ARCHS; do
   clang -c -fobjc-arc -O2 -target "$arch-apple-macos14.0" Sources/VirtualDisplayShim.m -o "$obj/VirtualDisplayShim.o"
   swiftc -O -swift-version 5 -target "$arch-apple-macos14.0" -module-name TVMirror \
     -import-objc-header Sources/VirtualDisplayShim.h \
-    Sources/*.swift "$obj/VirtualDisplayShim.o" -o "$obj/TVMirror"
+    "${sources[@]}" "$obj/VirtualDisplayShim.o" -o "$obj/TVMirror"
   slices+=("$obj/TVMirror")
 done
 if [ ${#slices[@]} -eq 1 ]; then
@@ -26,8 +30,7 @@ fi
 cp Info.plist "$APP/Contents/Info.plist"
 [ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 cp -R Resources/*.lproj "$APP/Contents/Resources/"   # localized permission prompts
-# By default an ad-hoc signature is tied to the build hash (cdhash), and after every rebuild macOS
-# forgets the Screen Recording permission. A requirement based on the identifier keeps it across builds.
+# Use an explicit requirement rather than the default ad-hoc cdhash. macOS may still ask for permissions again.
 codesign --force --sign - --identifier local.tvmirror.app \
   -r '=designated => identifier "local.tvmirror.app"' "$APP"
 echo "Done: $(pwd)/$APP"

@@ -228,7 +228,7 @@ final class AppModel: ObservableObject {
 
     func stop() {
         guard phase != .idle else { return }
-        monitor?.stop(); monitor = nil
+        monitor?.requestStop(); monitor = nil
         engine.stop()
         phase = .idle
         latency = nil
@@ -239,17 +239,14 @@ final class AppModel: ObservableObject {
         if let tv = activeTV { Task { await DLNA.stop(tv) } }
     }
 
-    func shutdown() {
-        monitor?.stop(); monitor = nil
-        engine.stop()
-        guard let tv = activeTV else { return }
-        let sem = DispatchSemaphore(value: 0)
-        Task.detached { await DLNA.stop(tv); sem.signal() }
-        _ = sem.wait(timeout: .now() + 2)
+    func shutdown() async {
+        monitor?.requestStop(); monitor = nil
+        await engine.stopAndWait()
+        if let tv = activeTV { await DLNA.stop(tv) }
     }
 
     private func engineStopped(_ reason: String) {
-        monitor?.stop(); monitor = nil
+        monitor?.requestStop(); monitor = nil
         phase = .idle
         latency = nil
         tvConnected = false
@@ -509,11 +506,28 @@ struct TVMirrorApp: App {
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var terminationRequested = false
+    private var terminationReplied = false
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        MainActor.assumeIsolated { AppModel.shared.shutdown() }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminationRequested else { return .terminateLater }
+        terminationRequested = true
+        Task {
+            await AppModel.shared.shutdown()
+            finishTermination(sender)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { self.finishTermination(sender) }
+        return .terminateLater
+    }
+
+    private func finishTermination(_ sender: NSApplication) {
+        guard !terminationReplied else { return }
+        terminationReplied = true
+        sender.reply(toApplicationShouldTerminate: true)
     }
 }
 

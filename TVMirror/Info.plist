@@ -6,6 +6,7 @@
 	<key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
 	<key>CFBundleExecutable</key><string>TVMirror</string>
 	<key>CFBundleIdentifier</key><string>local.tvmirror.app</string>
+	<key>TVMirrorProcessSupport</key><integer>2</integer>
 	<key>CFBundleName</key><string>TVMirror</string>
 	<key>CFBundleDisplayName</key><string>TVMirror</string>
 	<key>CFBundlePackageType</key><string>APPL</string>

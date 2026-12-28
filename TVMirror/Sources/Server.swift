@@ -78,6 +78,8 @@ final class StreamServer {
     private var path = StreamServer.randomPath()
     private var lastRefusalLog = 0.0
 
+    deinit { listener?.cancel() }
+
     struct PortBusy: LocalizedError { var errorDescription: String? { tr("ports 8090–8099 are busy", "порты 8090–8099 заняты") } }
 
     func start(preferredPort: UInt16 = 8090) throws {
@@ -137,6 +139,10 @@ final class StreamServer {
     // MARK: stream state
 
     var tsCount: Int { lock.lock(); defer { lock.unlock() }; return clients.count }
+    func tsCount(from host: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return clients.values.filter { $0.remote == host }.count
+    }
     var wantsTS: Bool { tsCount > 0 }
 
     /// The stream time from which the DLNA player started watching (the most recently connected one).
