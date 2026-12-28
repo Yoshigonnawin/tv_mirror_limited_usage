@@ -21,7 +21,9 @@ struct TV: Identifiable, Hashable, Codable {
 enum DLNA {
     static let avt = "urn:schemas-upnp-org:service:AVTransport:1"
     private static let stopTimeout = 3.0
+    private static let playTimeout = 12.0
     private static let stopSession = directSession(timeout: stopTimeout, resourceTimeout: stopTimeout, delegate: NoRedirects())
+    private static let playSession = directSession(timeout: playTimeout, resourceTimeout: playTimeout, delegate: NoRedirects())
     private static let telemetrySession = directSession(timeout: 1, resourceTimeout: 1, delegate: NoRedirects())
     private static let renderingSession = directSession(timeout: 2, resourceTimeout: 2, delegate: NoRedirects())
 
@@ -257,15 +259,49 @@ enum DLNA {
         try Task.checkCancellation()
         _ = try? await soap(c, "Stop", [("InstanceID", "0")], timeout: stopTimeout, session: stopSession)
         try Task.checkCancellation()
-        try await soap(c, "SetAVTransportURI", [("InstanceID", "0"), ("CurrentURI", url), ("CurrentURIMetaData", didl(url))])
+        do {
+            try await soap(c, "SetAVTransportURI", [("InstanceID", "0"), ("CurrentURI", url), ("CurrentURIMetaData", didl(url))],
+                           timeout: playTimeout, session: playSession)
+        } catch {
+            if !Task.isCancelled { log("DLNA SetAVTransportURI failed: \(error.localizedDescription)") }
+            throw error
+        }
         try await Task.sleep(nanoseconds: 500_000_000)
-        try await soap(c, "Play", [("InstanceID", "0"), ("Speed", "1")])
+        do {
+            try await soap(c, "Play", [("InstanceID", "0"), ("Speed", "1")], timeout: playTimeout, session: playSession)
+        } catch {
+            if !Task.isCancelled { log("DLNA Play failed: \(error.localizedDescription)") }
+            throw error
+        }
         log("DLNA: the TV accepted Play for \(url)")
     }
 
-    /// Initial Play (not automatic recovery): a lost response is not proof
+    static func isTransitioning(_ state: String?) -> Bool {
+        state == "TRANSITIONING" || state == "LG_TRANSITIONING"
+    }
+
+    /// Checks whether the TV is already playing or loading `uri` (including an open HTTP stream
+    /// client for this session's fresh random path), so `playWithRetry` does not send Stop/SetAVTransportURI
+    /// on top of a live stream.
+    private static func activeSessionReason(_ tv: TV, uri: String, hasClient: (() -> Bool)?) async -> String? {
+        let state = await transportState(tv)
+        guard !Task.isCancelled else { return nil }
+        if state == "PLAYING" || isTransitioning(state) {
+            let current = await currentURI(tv)
+            guard !Task.isCancelled else { return nil }
+            if current == uri { return "state \(state ?? "?")" }
+            if let current, !current.isEmpty, current != uri { return nil }
+        }
+        if hasClient?() == true {
+            if ["STOPPED", "PAUSED_PLAYBACK", "NO_MEDIA_PRESENT"].contains(state ?? "") { return nil }
+            return "stream client connected (state \(state ?? "unknown"))"
+        }
+        return nil
+    }
+
+    /// Initial Play (not automatic recovery): a lost response or slow SOAP reply is not proof
     /// that the renderer failed to start the requested URI.
-    static func playWithRetry(_ tv: TV, url: String) async throws {
+    static func playWithRetry(_ tv: TV, url: String, hasClient: (() -> Bool)? = nil) async throws {
         for attempt in 1...3 {
             do {
                 try await play(tv, url: url)
@@ -273,12 +309,18 @@ enum DLNA {
             } catch {
                 try Task.checkCancellation()
                 log("DLNA Play attempt \(attempt)/3 failed: \(error.localizedDescription)")
-                if attempt < 3 { try await Task.sleep(for: .seconds(attempt)) }
-                let playing = await isPlaying(tv, uri: url)
-                try Task.checkCancellation()
-                if playing {
-                    log("DLNA: playback of this session was confirmed after a SOAP error")
+                if let reason = await activeSessionReason(tv, uri: url, hasClient: hasClient) {
+                    log("DLNA: playback of this session was confirmed after a SOAP error (\(reason))")
                     return
+                }
+                try Task.checkCancellation()
+                if attempt < 3 {
+                    try await Task.sleep(for: .seconds(attempt))
+                    if let reason = await activeSessionReason(tv, uri: url, hasClient: hasClient) {
+                        log("DLNA: playback of this session was confirmed after a SOAP error (\(reason))")
+                        return
+                    }
+                    try Task.checkCancellation()
                 }
             }
         }

@@ -148,7 +148,7 @@ final class MenuStream {
                 let path = s.server.authorize(host: tv.ip)
                 let uri = "http://\(address):\(s.server.port)\(path)"
                 s.uri = uri
-                try await DLNA.playWithRetry(tv, url: uri)
+                try await DLNA.playWithRetry(tv, url: uri, hasClient: { s.server.tsCount(from: tv.ip) > 0 })
                 try Task.checkCancellation()
                 let monitor = DLNALatency(tv: tv, engine: s.engine, server: s.server, catchUp: preset.catchUp,
                                           target: preset.target, catchRate: ViewingPreset.catchRate)
@@ -212,7 +212,7 @@ final class MenuStream {
                     effect = .playCurrentURI
                 } else {
                     let state = await DLNA.transportState(tv)
-                    let current = state == "PLAYING" || state == "TRANSITIONING" ? await DLNA.currentURI(tv) : nil
+                    let current = state == "PLAYING" || DLNA.isTransitioning(state) ? await DLNA.currentURI(tv) : nil
                     let remote = ReconnectPolicy.Remote(state: state, currentURI: current, ourURI: uri)
                     guard !Task.isCancelled else { return }
                     clientChanged(s)

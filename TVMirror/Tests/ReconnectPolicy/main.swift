@@ -136,7 +136,7 @@ lateClient.renderer(playing, now: 14, hasClient: true)
 precondition(lateClient.shouldMuteMac && lateClient.next(now: 15) == nil && lateClient.attempts == 3)
 print("After three accepted Plays, a late client needs own PLAYING and consumes no extra attempt")
 
-for (state, uri) in [("STOPPED", own), ("PAUSED_PLAYBACK", own), ("PLAYING", foreign), ("TRANSITIONING", foreign)] {
+for (state, uri) in [("STOPPED", own), ("PAUSED_PLAYBACK", own), ("PLAYING", foreign), ("TRANSITIONING", foreign), ("LG_TRANSITIONING", foreign)] {
     let remote = ReconnectPolicy.Remote(state: state, currentURI: uri, ourURI: own)
     for var changed in [stalled, noClient] {
         changed.renderer(remote, now: 18, hasClient: true)
@@ -169,6 +169,7 @@ for (state, uri) in [("STOPPED", own), ("PAUSED_PLAYBACK", own), ("PLAYING", for
     print("\(state) (\(uri)) with HTTP still open: release mute, latch manual until user Play")
 }
 precondition(ReconnectPolicy.Remote(state: "PLAYING", currentURI: "", ourURI: own) == .unavailable)
+precondition(ReconnectPolicy.Remote(state: "LG_TRANSITIONING", currentURI: own, ourURI: own) == .unavailable)
 
 func awaitingManualPlay() -> ReconnectPolicy {
     var playback = ReconnectPolicy()

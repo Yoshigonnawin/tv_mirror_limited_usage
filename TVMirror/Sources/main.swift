@@ -199,7 +199,8 @@ enum Headless {
                 activeTV = tv
                 let path = server.authorize(host: tv.ip)
                 do {
-                    try await DLNA.playWithRetry(tv, url: "http://\(me):\(server.port)\(path)")
+                    try await DLNA.playWithRetry(tv, url: "http://\(me):\(server.port)\(path)",
+                                                 hasClient: { server.tsCount(from: tv.ip) > 0 })
                 } catch {
                     if !Task.isCancelled {
                         log("DLNA: \(error.localizedDescription) Stopping capture.")
